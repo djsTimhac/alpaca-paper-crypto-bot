@@ -466,7 +466,6 @@
   function render(doc) {
     hadSuccess = true;
     $("loading").hidden = true;
-    $("fatal").hidden = true;
     $("content").hidden = false;
 
     const account = doc.account || {};
@@ -526,9 +525,9 @@
         warn.textContent = `Aktualisierung fehlgeschlagen (${error.message}). Angezeigt wird der zuletzt geladene Stand.`;
         warn.hidden = false;
       } else {
-        $("loading").hidden = true;
-        $("fatal").hidden = false;
-        $("fatal-detail").textContent = `Technischer Hinweis: ${error.message}`;
+        $("loading").hidden = false;
+        $("loading").textContent =
+          `Status konnte nicht geladen werden (${error.message}). Bitte die Actions-Läufe auf GitHub prüfen.`;
         $("updated").textContent = "Status nicht verfügbar";
       }
     }
