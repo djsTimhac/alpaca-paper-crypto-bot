@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Papierkonto-Bot · Status</title>
+  <meta name="description" content="Statusseite eines Krypto-Trading-Bots auf einem Alpaca-Papierkonto. Nur Spielgeld, kein Echtgeld.">
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="sheet-frame">
+    <div class="sheet">
+      <header class="masthead">
+        <div class="brand">
+          <span class="brand-name">Paper Trading Bot</span>
+        </div>
+        <div class="masthead-meta" id="updated" aria-live="polite">Lade Status …</div>
+      </header>
+
+      <div id="loading" class="loading">Lade Status …</div>
+      <div id="fatal" class="fatal" hidden>
+        <h2>Noch kein Status vorhanden</h2>
+        <p>Die Datei <code>status.json</code> fehlt oder konnte nicht geladen werden. Sie entsteht bei jedem erfolgreichen Lauf des Bots.</p>
+        <p>Starte den Workflow auf GitHub unter <a href="https://github.com/djsTimhac/alpaca-paper-crypto-bot/actions" rel="noopener">Actions → Paper-Trading-Bot → Run workflow</a>. Vorher müssen die Secrets <code>ALPACA_API_KEY</code> und <code>ALPACA_SECRET_KEY</code> eingetragen sein.</p>
+        <p class="fatal-detail" id="fatal-detail"></p>
+      </div>
+
+      <main id="content" hidden>
+        <div class="banners" id="banners"></div>
+        <p class="banner banner-warn" id="refresh-warning" hidden></p>
+
+        <section class="hero" aria-label="Kontostand">
+          <div class="hero-main">
+            <p class="hero-label">Kontostand <span class="muted">· Spielgeld in US-Dollar</span></p>
+            <p class="hero-value" id="equity-value">–</p>
+            <p class="hero-sub" id="equity-sub">–</p>
+            <div class="chips" id="chips"></div>
+            <div class="allocation">
+              <div class="allocation-bar" id="allocation-bar" role="img" aria-label="Verteilung von Cash und Positionen"></div>
+              <ul class="allocation-legend" id="allocation-legend" aria-label="Legende zur Verteilung"></ul>
+            </div>
+          </div>
+          <div class="hero-side">
+            <div class="stamp" role="img" aria-label="Stempel: Alpaca Papierkonto, nur Spielgeld, kein Echtgeld">
+              <span class="stamp-small">Alpaca</span>
+              <span class="stamp-big">Papierkonto</span>
+              <span class="stamp-rule" aria-hidden="true"></span>
+              <span class="stamp-line">Nur Spielgeld</span>
+              <span class="stamp-line">Kein Echtgeld</span>
+            </div>
+            <p class="stamp-caption">Handelsendpunkt fest auf <code>paper-api.alpaca.markets</code>. Live-Orders sind im Code gesperrt.</p>
+          </div>
+        </section>
+
+        <section class="kpis" id="kpis" aria-label="Kennzahlen"></section>
+
+        <section class="section" aria-labelledby="signals-title">
+          <div class="section-head">
+            <h2 class="section-title" id="signals-title">Signale <small>SMA 20 gegen SMA 50 · 15-Minuten-Kerzen</small></h2>
+            <p class="section-side">Nur abgeschlossene Kerzen</p>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Signal</th>
+                  <th scope="col" class="num">Kurs</th>
+                  <th scope="col" class="num">SMA 20</th>
+                  <th scope="col" class="num">SMA 50</th>
+                  <th scope="col" class="num">Abstand</th>
+                </tr>
+              </thead>
+              <tbody id="signals-body"></tbody>
+            </table>
+          </div>
+          <p class="fine">Kauf, wenn SMA 20 über SMA 50 liegt. Verkauf, wenn SMA 20 darunter liegt. Ob daraus eine Order wird, entscheiden Position, freie Plätze, Pause und offene Orders.</p>
+        </section>
+
+        <section class="section" aria-labelledby="positions-title">
+          <div class="section-head">
+            <h2 class="section-title" id="positions-title">Positionen <small id="positions-count">–</small></h2>
+            <p class="section-side">Stop-Loss −4 % · Gewinnmitnahme +6 %</p>
+          </div>
+          <div class="table-wrap" id="positions-wrap" hidden>
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th scope="col">Symbol</th>
+                  <th scope="col" class="num">Menge</th>
+                  <th scope="col" class="num">Einstieg</th>
+                  <th scope="col" class="num">Aktuell</th>
+                  <th scope="col" class="num">Wert</th>
+                  <th scope="col" class="num">Stop-Loss</th>
+                  <th scope="col" class="num">Gewinnziel</th>
+                  <th scope="col" class="num">Unrealisiert</th>
+                </tr>
+              </thead>
+              <tbody id="positions-body"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="positions-empty" hidden>Keine offenen Positionen. Der Bot kauft, sobald SMA 20 über SMA 50 liegt, ein Platz frei ist und keine Pause aktiv ist.</p>
+          <p class="fine">Positionen mit dem Vermerk „extern“ gehören nicht zur Strategie. Der Bot verwaltet sie nicht, sie zählen aber zum Limit von drei offenen Positionen.</p>
+        </section>
+
+        <section class="section" aria-labelledby="orders-run-title">
+          <div class="section-head">
+            <h2 class="section-title" id="orders-run-title">Orders in diesem Lauf</h2>
+            <p class="section-side">Vom Bot gesetzt · Market, GTC, nur Papierkonto</p>
+          </div>
+          <div class="table-wrap" id="orders-run-wrap" hidden>
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th scope="col">Zeit (UTC)</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col" class="num">Aktion</th>
+                  <th scope="col" class="num">Menge</th>
+                  <th scope="col">Grund</th>
+                  <th scope="col" class="num">Status</th>
+                  <th scope="col" class="num">Kurs</th>
+                </tr>
+              </thead>
+              <tbody id="orders-run-body"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="orders-run-empty" hidden>Keine Orders in diesem Lauf.</p>
+        </section>
+
+        <section class="section" aria-labelledby="open-orders-title">
+          <div class="section-head">
+            <h2 class="section-title" id="open-orders-title">Offene Orders <small id="open-orders-count">–</small></h2>
+            <p class="section-side">Symbole mit offenen Orders lässt der Bot unangetastet</p>
+          </div>
+          <div class="table-wrap" id="open-orders-wrap" hidden>
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Seite</th>
+                  <th scope="col">Typ</th>
+                  <th scope="col" class="num">Menge</th>
+                  <th scope="col" class="num">Limit</th>
+                  <th scope="col" class="num">Stop</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="num">Seit</th>
+                </tr>
+              </thead>
+              <tbody id="open-orders-body"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="open-orders-empty" hidden>Keine offenen Orders im Papierkonto.</p>
+        </section>
+
+        <section class="section" aria-labelledby="trades-title">
+          <div class="section-head">
+            <h2 class="section-title" id="trades-title">Letzte Trades <small>abgeschlossen, aus der Alpaca-Order-Historie</small></h2>
+            <p class="section-side">FIFO · ohne Gebühren</p>
+          </div>
+          <div class="table-wrap" id="trades-wrap" hidden>
+            <table class="ledger">
+              <thead>
+                <tr>
+                  <th scope="col">Verkauf (UTC)</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col" class="num">Ergebnis</th>
+                  <th scope="col" class="num">Ergebnis %</th>
+                  <th scope="col" class="num">Menge</th>
+                  <th scope="col" class="num">Kauf → Verkauf</th>
+                </tr>
+              </thead>
+              <tbody id="trades-body"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="trades-empty" hidden>Noch keine abgeschlossenen Trades in den letzten 30 Tagen.</p>
+        </section>
+
+        <footer class="footer">
+          <p><strong>Regeln:</strong> 5 % des Kontos pro Position · max. 3 offene Positionen · kein Hebel · Stop-Loss −4 % · Gewinnmitnahme +6 % · 4 Stunden Pause für neue Käufe nach 2 Verlusttrades in Folge.</p>
+          <p>Der Bot liest Positionen, offene Orders und die Order-Historie bei jedem Lauf direkt aus dem Alpaca-Papierkonto. Er nutzt keine Datenbank und speichert keinen Zustand im Repository. Diese Seite zeigt ausschließlich Spielgeld-Daten. Keine Anlageberatung.</p>
+          <p><a href="https://github.com/djsTimhac/alpaca-paper-crypto-bot" rel="noopener">Quellcode auf GitHub</a> · <a href="https://github.com/djsTimhac/alpaca-paper-crypto-bot/actions" rel="noopener">Actions-Läufe</a></p>
+        </footer>
+      </main>
+    </div>
+  </div>
+  <script src="app.js" defer></script>
+</body>
+</html>
