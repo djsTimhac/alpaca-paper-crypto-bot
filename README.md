@@ -1,2 +1,139 @@
-# alpaca-paper-crypto-bot
-Krypto-Trading-Bot für ein Alpaca-Papierkonto (nur Spielgeld): SMA-20/50-Strategie auf BTC/USD, ETH/USD und SOL/USD, alle 15 Minuten per GitHub Actions, inklusive Backtest und Statusseite über GitHub Pages.
+# Alpaca Papierkonto-Bot · BTC/USD, ETH/USD, SOL/USD
+
+Ein einfacher, nachvollziehbarer Krypto-Trading-Bot für ein **Alpaca-Papierkonto**.
+Er läuft kostenlos über **GitHub Actions** (öffentliches Repository), alle 15 Minuten per Zeitplan und auf Knopfdruck.
+Es gibt keinen eigenen Server, keine Datenbank und keinen gespeicherten Zustand im Repository.
+
+> **Nur Spielgeld.** Der Bot handelt ausschließlich auf `paper-api.alpaca.markets`. Live-Orders sind im Code gesperrt. Keine Anlageberatung.
+
+- **Statusseite:** <https://djstimhac.github.io/alpaca-paper-crypto-bot/>
+- **Actions-Läufe:** <https://github.com/djsTimhac/alpaca-paper-crypto-bot/actions>
+
+## Regeln
+
+| Regel | Wert |
+| --- | --- |
+| Märkte | BTC/USD, ETH/USD, SOL/USD |
+| Signal | SMA 20 gegen SMA 50 auf abgeschlossenen 15-Minuten-Kerzen |
+| Kauf | SMA 20 über SMA 50 und keine Position im Symbol |
+| Verkauf | SMA 20 unter SMA 50 |
+| Größe | höchstens 5 % des Kontostands pro Position (ohne Hebel, nur mit Cash) |
+| Offene Positionen | maximal 3 |
+| Stop-Loss | 4 % unter dem Einstieg |
+| Gewinnmitnahme | +6 % ab Einstieg |
+| Pause | 4 Stunden keine neuen Käufe nach 2 Verlusttrades in Folge |
+
+### Ablauf eines Laufs (`bot.py`)
+
+1. **Zustand lesen:** Konto, Positionen, offene Orders und die Order-Historie der letzten 30 Tage kommen bei jedem Lauf direkt aus dem Alpaca-Papierkonto.
+2. **Kurzdaten holen:** 15-Minuten-Kerzen für BTC/USD, ETH/USD und SOL/USD. Die laufende Kerze wird ignoriert; SMA 20/50 nutzen nur abgeschlossene Kerzen. Bei weniger als 50 Kerzen gibt es für das Symbol kein Signal.
+3. **Ausstiege zuerst:** Für jede Position im Strategie-Universum wird geprüft: Stop-Loss (−4 %), Gewinnmitnahme (+6 %), Verkaufssignal (SMA 20 < SMA 50). Der aktuelle Positionspreis aus Alpaca wird dabei mit dem Einstiegspreis verglichen. Ein `market`-Verkauf mit `time_in_force=gtc` schließt die ganze Position.
+4. **Einstiege danach:** Symbole mit Kaufsignal werden nur gekauft, wenn keine Pause aktiv ist, ein Platz frei ist, keine offene Order im Symbol existiert und genug Cash vorhanden ist. Das Ordervolumen ist auf 5 % des Kontostands begrenzt (Menge auf 9 Nachkommastellen abgerundet, Mindestgröße 10 $).
+5. **Ergebnis:** Nach dem Handel wird der Zustand frisch aus Alpaca gelesen. Der Lauf schreibt `docs/status.json` für die Statusseite (ohne Secrets, ohne Kontonummer) und beendet sich mit Code 1, wenn eine Order abgelehnt wurde oder ein Fehler auftrat.
+
+### Verhalten in Sonderfällen
+
+- **Pause:** Zwei Verlusttrades in Folge lösen eine Pause aus, die 4 Stunden nach dem auslösenden Verlust endet. Ein weiterer Verlust in Folge verlängert sie. Ein Gewinntrade setzt die Verlustserie zurück, beendet eine bereits ausgelöste Pause aber nicht vorzeitig. Während der Pause sind nur **neue Käufe** gesperrt; Stop-Loss, Gewinnmitnahme und Verkaufssignale laufen weiter, damit offene Positionen nicht ungeschützt bleiben.
+- **Woher kommt die Verlustserie?** Aus den gefüllten Orders der letzten 30 Tage (Käufe und Verkäufe werden je Symbol FIFO zu Round-Trips verrechnet), nicht aus einer lokalen Datei. Auch manuelle Trades des Kontos in BTC/USD, ETH/USD und SOL/USD zählen mit. Verkäufe ohne passenden Kauf im 30-Tage-Fenster werden ignoriert. Gebühren werden nicht verrechnet (Papierkonto).
+- **Offene Orders:** Hat ein Symbol bereits eine offene Order (z. B. ein manueller Limit-Verkauf), lässt der Bot dieses Symbol in diesem Lauf unangetastet, um keine Doppelorders zu erzeugen. Offene Kauforders auf Symbole ohne Position belegen einen der drei Plätze.
+- **Fremde Positionen:** Positionen außerhalb der drei Märkte (z. B. LINK/USD) werden nicht verwaltet, zählen aber zum Limit von drei offenen Positionen. Die Statusseite kennzeichnet sie als „extern“.
+- **Stop-Loss-Takt:** Der Bot prüft die Regeln bei jedem Lauf, also alle 15 Minuten (GitHub kann Läufe bei hoher Last verzögern). Der Stop-Loss ist kein intraday beim Broker hinterlegter Stop; zwischen zwei Läufen kann der Kurs über die 4 % hinausfallen. Im Backtest werden Stop und Ziel dagegen innerhalb jeder Kerze über Hoch/Tief geprüft.
+- **Konto nicht bereit:** Ist das Konto gesperrt (`trading_blocked`, `account_blocked`, `trade_suspended_by_user`), nicht `ACTIVE` oder ist `crypto_status` nicht `ACTIVE`, setzt der Bot keine Orders und beendet den Lauf mit Fehler.
+
+## Sicherheit: nur Papierkonto
+
+- **Fester Endpunkt:** `alpaca_client.py` verdrahtet `https://paper-api.alpaca.markets` als Konstante. Der Endpunkt lässt sich weder über Umgebungsvariablen noch über Argumente ändern.
+- **Sperre vor jedem Request:** `assert_paper_endpoint()` prüft vor jedem Handelsrequest und vor jeder Order, dass Schema, Host und Port exakt dem Papierendpunkt entsprechen. Jeder andere Host (z. B. `api.alpaca.markets`) löst `LiveTradingBlockedError` aus, bevor ein Request gesendet wird.
+- **Live-Schlüssel nutzlos:** Ein Live-Schlüssel wird vom Papierendpunkt mit 401/403 abgelehnt; der Bot setzt dann keine Orders.
+- **Secrets nur in GitHub:** Der Code liest ausschließlich `ALPACA_API_KEY` und `ALPACA_SECRET_KEY` aus der Umgebung. Im Repository, in `status.json` und in den Logs stehen keine Schlüssel. Der Client gibt Schlüssel nicht über `repr` aus und wiederholt POST-Orders nie automatisch (keine Doppelorders bei Zeitüberschreitung).
+- **Maskierte Logs:** Das Protokoll zeigt `ALPACA_API_KEY=****, ALPACA_SECRET_KEY=****`. Zusätzlich ersetzt `SecretScrubber` versehentlich auftauchende Schlüsselwerte durch `****`. Kontonummer und Konto-ID werden weder geloggt noch veröffentlicht.
+- **Öffentliches Repository:** Actions-Logs und die Statusseite sind öffentlich lesbar. Deshalb enthält die Statusdatei nur Papierkonto-Daten (Kontostand, Positionen, Orders, Trades) – keine Schlüssel, keine Kontonummer, keine Order-IDs.
+
+## Einrichtung in GitHub
+
+### 1. Alpaca-Papierschlüssel holen
+
+Im Alpaca-Dashboard auf **Paper Trading** umschalten und dort unter **API Keys** einen Schlüssel erzeugen (bzw. anzeigen): API Key ID und Secret Key. Das sind die Papierkonto-Schlüssel, nicht die Live-Schlüssel.
+
+### 2. Secrets eintragen
+
+Im Repository: **Settings → Secrets and variables → Actions → New repository secret**. Genau diese beiden Namen anlegen:
+
+| Name | Wert |
+| --- | --- |
+| `ALPACA_API_KEY` | API Key ID des Alpaca-Papierkontos |
+| `ALPACA_SECRET_KEY` | Secret Key des Alpaca-Papierkontos |
+
+Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, Commits oder Chats schreiben.
+
+### 3. Workflow starten
+
+- **Actions → Paper-Trading-Bot → Run workflow → Run workflow** startet einen Lauf sofort.
+- Der Zeitplan (`cron: "*/15 * * * *"`, UTC) läuft danach automatisch auf dem Branch `main`. Der erste geplante Lauf kommt zur nächsten Viertelstunde.
+- Der Workflow ist bereits aktiviert. Ohne die beiden Secrets schlägt der Bot-Lauf mit einer klaren Meldung fehl und setzt keine Orders.
+
+### 4. Statusseite (GitHub Pages)
+
+- **Settings → Pages** ist auf **Source: GitHub Actions** eingestellt. Die Seite wird nach jedem erfolgreichen Bot-Lauf mit veröffentlicht.
+- URL: <https://djstimhac.github.io/alpaca-paper-crypto-bot/>
+- Bis zum ersten erfolgreichen Lauf zeigt die Seite einen Hinweis, wie man den Workflow startet.
+
+## Dateien
+
+| Datei | Zweck |
+| --- | --- |
+| `bot.py` | Ein kompletter Bot-Lauf: Daten holen, Regeln prüfen, Orders setzen, Status schreiben |
+| `strategy.py` | Regeln und Berechnungen (SMA, Signale, Positionsgröße, FIFO-Round-Trips, Pause) |
+| `alpaca_client.py` | Alpaca-Client mit Papierendpunkt-Sperre, Kursdaten und Orderaufgabe |
+| `backtest.py` | Backtest über die letzten 30 Tage (Standard) mit Tabellenausgabe |
+| `formatting.py` | Zahlenformat (deutsch) und Tabellen für Logs und Backtest |
+| `test_bot.py` | Tests mit lokalem Fake-Alpaca-Server (kein echtes Konto nötig) |
+| `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Zeitplan alle 15 Minuten + manueller Start + Pages |
+| `docs/` | Statusseite (`index.html`, `style.css`, `app.js`, `favicon.svg`); `status.json` wird pro Lauf erzeugt |
+| `requirements.txt` | Python-Abhängigkeit (`requests`) |
+
+## Lokal starten
+
+Voraussetzungen: Python 3.10 oder neuer.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# Tests (Fake-Alpaca-Server, kein echtes Konto, keine Secrets nötig)
+python test_bot.py
+
+# Backtest über die letzten 30 Tage (nur Lesen von Kursdaten)
+python backtest.py
+python backtest.py --days 30 --equity 100000
+
+# Ein echter Lauf gegen das Papierkonto (Schlüssel nur in die Umgebung, nicht in Dateien)
+export ALPACA_API_KEY="..."
+export ALPACA_SECRET_KEY="..."
+python bot.py
+```
+
+- `backtest.py` braucht keine Schlüssel: Die Alpaca-Krypto-Kursdaten sind ohne Anmeldung abrufbar. Falls Alpaca einmal Schlüssel verlangt, werden `ALPACA_API_KEY` und `ALPACA_SECRET_KEY` aus der Umgebung mitgesendet.
+- Ein lokaler `bot.py`-Lauf schreibt `docs/status.json` (in `.gitignore`, wird nicht eingecheckt).
+- `test_bot.py` nutzt einen lokalen HTTP-Server, der Konto, Positionen, Orders und Bars nachbildet. Der Produktivcode spricht dabei weiterhin nur `https://paper-api.alpaca.markets` an; ein Test-Adapter leitet die Requests auf `127.0.0.1` um. Die Tests prüfen unter anderem: Kaufsignal, Stop-Loss, Gewinnmitnahme, Verkaufssignal, max. 3 Positionen, 5-%-Cap, Cash-Grenze ohne Hebel, Verluste in Folge inkl. Pause und Ablauf, offene Orders, abgelehnte Orders, fehlende/falsche Secrets, Papierendpunkt-Sperre und den Backtest.
+
+## Backtest
+
+`python backtest.py` lädt 32 Tage 15-Minuten-Kerzen (30 Tage Handelsfenster + 2 Tage Aufwärmphase für SMA 50) und wendet dieselben Regeln an. Die Ausgabe enthält:
+
+- **Gesamtergebnis:** Endkapital, Rendite, Trades, Gewinne/Verluste, Trefferquote, Profitfaktor, max. Drawdown, Anzahl Pausen.
+- **Buy & Hold im Vergleich:** BTC/USD, ETH/USD, SOL/USD, gleichgewichtet und die Strategie.
+- **Je Markt:** Trades, Gewinne, Verluste, Trefferquote, P&L, Ø P&L je Trade.
+- **Abgeschlossene Trades:** Kauf-/Verkaufszeit (UTC), Menge, Kurse, P&L, Grund (Stop-Loss, Gewinnmitnahme, Verkaufssignal, Backtest-Ende).
+
+**Annahmen:** Signale und Signal-Ausstiege zum Schlusskurs der Kerze; Stop-Loss und Gewinnmitnahme über Hoch/Tief der Kerze, bei gleichzeitigem Treffer hat der Stop-Loss Vorrang; Lücken werden zum Eröffnungskurs gefüllt; keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen; Pausen sperren nur neue Käufe. Die Pause wird wie im Live-Bot aus der FIFO-Trade-Historie abgeleitet. Vergangene Ergebnisse sagen nichts über zukünftige Entwicklungen aus.
+
+## Grenzen und Hinweise
+
+- **Zeitplan:** GitHub Actions führt geplante Workflows auf öffentlichen Repositories kostenlos aus, kann sie bei hoher Last aber um einige Minuten verzögern. Der kürzeste sinnvolle Takt ist 15 Minuten; der Bot ist darauf ausgelegt.
+- **60-Tage-Regel:** GitHub deaktiviert geplante Workflows automatisch, wenn 60 Tage lang keine Aktivität im Repository war. Ein manueller Lauf oder ein Commit reaktiviert den Zeitplan.
+- **Mindestordersumme:** Alpaca verlangt für USD-Kryptopaare mindestens 10 $ Ordervolumen. Bei 5 % pro Position werden Käufe erst ab etwa 200 $ Kontostand möglich.
+- **Krypto-Orders:** Der Bot nutzt ausschließlich `market`-Orders mit `time_in_force=gtc` und `qty` (max. 9 Nachkommastellen). Krypto-Bracket-Orders werden von Alpaca nicht unterstützt; deshalb überwacht der Bot Stop-Loss und Gewinnmitnahme selbst bei jedem Lauf.
+- **Kein Short, kein Hebel:** Es wird nur gekauft, was mit dem verfügbaren Cash bezahlt werden kann. Verkauft wird nur, was als Position vorhanden ist.
+- **Papierkonto:** Ausführung, Preise und Fills im Papierkonto können vom echten Markt abweichen. Das ist Spielgeld und keine Anlageberatung.
