@@ -18,12 +18,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-from strategy import format_decimal, iso_z, parse_utc
+from strategy import SYMBOLS, format_decimal, iso_z, parse_utc
 
 PAPER_TRADING_HOST = "paper-api.alpaca.markets"
 PAPER_TRADING_BASE_URL = f"https://{PAPER_TRADING_HOST}"
 MARKET_DATA_BASE_URL = "https://data.alpaca.markets"
-ORDER_SYMBOLS = ("BTC/USD", "ETH/USD", "SOL/USD")
 
 
 class AlpacaError(RuntimeError):
@@ -331,7 +330,7 @@ class AlpacaPaperClient:
 
     # -- Orderaufgabe (nur Papierkonto, nur Market/GTC) -----------------------
     def submit_market_order(self, symbol: str, side: str, qty: Any) -> dict[str, Any]:
-        if symbol not in ORDER_SYMBOLS:
+        if symbol not in SYMBOLS:
             raise ValueError(f"Symbol {symbol!r} ist nicht Teil der Strategie.")
         if side not in ("buy", "sell"):
             raise ValueError(f"Ungültige Order-Seite: {side!r}")
