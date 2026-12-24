@@ -1,60 +1,33 @@
 #!/usr/bin/env python3
-"""Tests für den Papierkonto-Bot.
+"""Fake-Alpaca-Server und Testhilfen für die Tests des Papierkonto-Bots.
 
-Kein echtes Konto nötig: Ein lokaler Fake-Alpaca-Server imitiert Papierkonto,
-Positionen, Orders und Kursdaten. Der Produktivcode spricht weiterhin nur mit
-https://paper-api.alpaca.markets; ein Test-Adapter leitet die Requests auf localhost um.
+Kein echtes Konto nötig: Der lokale Server imitiert Papierkonto, Positionen,
+Orders und Kursdaten. Der Produktivcode spricht weiterhin nur mit
+https://paper-api.alpaca.markets; der Test-Adapter leitet die Requests auf localhost um.
 """
 
 from __future__ import annotations
 
-import io
 import json
-import os
-import tempfile
 import threading
-import unittest
 import uuid
-from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
 
-import backtest
-import bot
-from alpaca_client import (
-    AlpacaApiError,
-    AlpacaError,
-    AlpacaPaperClient,
-    LiveTradingBlockedError,
-    MissingCredentialsError,
-    PAPER_TRADING_BASE_URL,
-    assert_paper_endpoint,
-)
+from alpaca_client import AlpacaPaperClient
 from strategy import (
-    BUY,
-    HOLD,
-    SELL,
     SYMBOLS,
     RoundTrip,
-    clean_bars,
-    compute_pause_state,
-    compute_signal,
     display_symbol,
-    evaluate_exit,
     format_decimal,
     iso_z,
-    match_round_trips,
     normalize_symbol,
     parse_utc,
-    position_target_notional,
-    quantity_for_notional,
-    update_pause_with_trade,
 )
 
 API_KEY = "PKTESTKEY1234567890"
