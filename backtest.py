@@ -171,6 +171,7 @@ def simulate(
 
     for t in events:
         close_time = t + BAR_INTERVAL
+        held_at_start = set(positions)
         for s in syms:
             hit = bars_at[s].get(t)
             if hit is not None:
@@ -204,9 +205,11 @@ def simulate(
             if exit_price is not None and reason is not None:
                 close_position(s, exit_price, close_time, reason)
 
-        # 2) Einstiege: nur bei Kaufsignal, ohne Pause, mit freiem Platz und Cash
+        # 2) Einstiege: nur bei Kaufsignal, ohne Pause, mit freiem Platz und Cash.
+        # Kein Wiedereinstieg in derselben Kerze, wenn das Symbol zu Kerzenbeginn gehalten
+        # wurde (ein Ausstieg im selben Lauf schließt einen erneuten Kauf aus, wie im Live-Bot).
         for s in syms:
-            if s in positions:
+            if s in positions or s in held_at_start:
                 continue
             hit = bars_at[s].get(t)
             if hit is None:
@@ -426,6 +429,8 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     lines.append("- Keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen.")
     lines.append("- Während einer Pause sind nur neue Käufe gesperrt; Stop-Loss, Gewinnmitnahme und")
     lines.append("  Verkaufssignale laufen weiter. Order-Historie für die Verlustserie: FIFO wie im Live-Bot.")
+    lines.append("- Nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich")
+    lines.append("  (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft).")
     lines.append("- Vergangene Ergebnisse sind keine Garantie für zukünftige Entwicklungen. Nur Spielgeld.")
     return "\n".join(lines)
 
