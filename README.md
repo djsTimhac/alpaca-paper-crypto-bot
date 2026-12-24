@@ -87,7 +87,9 @@ Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, 
 | `alpaca_client.py` | Alpaca-Client mit Papierendpunkt-Sperre, Kursdaten und Orderaufgabe |
 | `backtest.py` | Backtest über die letzten 30 Tage (Standard) mit Tabellenausgabe |
 | `formatting.py` | Zahlenformat (deutsch) und Tabellen für Logs und Backtest |
-| `test_bot.py` | Tests mit lokalem Fake-Alpaca-Server (kein echtes Konto nötig) |
+| `test_bot.py` | End-to-End- und CLI-Tests; `python test_bot.py` startet die gesamte Testsuite |
+| `test_units.py` | Unit-Tests für Strategie, Papierendpunkt-Sperre, Client-Schutz und Backtest |
+| `test_support.py` | Lokaler Fake-Alpaca-Server und Testhilfen (kein echtes Konto nötig) |
 | `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Zeitplan alle 15 Minuten + manueller Start + Pages |
 | `docs/` | Statusseite (`index.html`, `style.css`, `app.js`, `favicon.svg`); `status.json` wird pro Lauf erzeugt |
 | `requirements.txt` | Python-Abhängigkeit (`requests`) |
@@ -116,7 +118,7 @@ python bot.py
 
 - `backtest.py` braucht keine Schlüssel: Die Alpaca-Krypto-Kursdaten sind ohne Anmeldung abrufbar. Falls Alpaca einmal Schlüssel verlangt, werden `ALPACA_API_KEY` und `ALPACA_SECRET_KEY` aus der Umgebung mitgesendet.
 - Ein lokaler `bot.py`-Lauf schreibt `docs/status.json` (in `.gitignore`, wird nicht eingecheckt).
-- `test_bot.py` nutzt einen lokalen HTTP-Server, der Konto, Positionen, Orders und Bars nachbildet. Der Produktivcode spricht dabei weiterhin nur `https://paper-api.alpaca.markets` an; ein Test-Adapter leitet die Requests auf `127.0.0.1` um. Die Tests prüfen unter anderem: Kaufsignal, Stop-Loss, Gewinnmitnahme, Verkaufssignal, max. 3 Positionen, 5-%-Cap, Cash-Grenze ohne Hebel, Verluste in Folge inkl. Pause und Ablauf, offene Orders, abgelehnte Orders, fehlende/falsche Secrets, Papierendpunkt-Sperre und den Backtest.
+- `test_bot.py` nutzt einen lokalen HTTP-Server, der Konto, Positionen, Orders und Bars nachbildet. Der Produktivcode spricht dabei weiterhin nur `https://paper-api.alpaca.markets` an; ein Test-Adapter leitet die Requests auf `127.0.0.1` um. Die Tests prüfen unter anderem: Kaufsignal, Stop-Loss, Gewinnmitnahme, Verkaufssignal, max. 3 Positionen, 5-%-Cap, Cash-Grenze ohne Hebel, Pause nach 2 Verlusten inkl. Ablauf, offene Orders, abgelehnte Orders, fehlende/falsche Secrets, Papierendpunkt-Sperre und den Backtest. `python test_bot.py` startet alle Testmodule (`test_bot.py`, `test_units.py`), `python test_units.py` nur die Unit-Tests.
 
 ## Backtest
 
