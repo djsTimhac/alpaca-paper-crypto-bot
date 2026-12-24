@@ -20,6 +20,9 @@ jobs:
     name: Bot-Lauf (Papierkonto)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      bot_ok: ${{ steps.bot.outcome == 'success' }}
+      has_status: ${{ steps.status.outputs.has_status }}
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v7
@@ -34,15 +37,30 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Bot ausführen (nur Papierkonto)
+        id: bot
+        # Fehler brechen den Lauf nicht sofort ab: Die Statusdatei wird noch veröffentlicht
+        # und der Lauf wird am Ende im Job "Ergebnis melden" rot markiert.
+        continue-on-error: true
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: python bot.py
 
+      - name: Statusdatei prüfen
+        id: status
+        run: |
+          if [ -f docs/status.json ]; then
+            echo "has_status=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_status=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: GitHub Pages konfigurieren
+        if: steps.status.outputs.has_status == 'true'
         uses: actions/configure-pages@v6
 
       - name: Statusseite als Artefakt hochladen
+        if: steps.status.outputs.has_status == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs
@@ -50,6 +68,7 @@ jobs:
   deploy:
     name: Statusseite veröffentlichen
     needs: trade
+    if: always() && needs.trade.outputs.has_status == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -59,3 +78,25 @@ jobs:
       - name: Auf GitHub Pages veröffentlichen
         id: deployment
         uses: actions/deploy-pages@v5
+
+  finish:
+    name: Ergebnis melden
+    needs: [trade, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bot-Fehler melden
+        if: needs.trade.outputs.bot_ok != 'true'
+        run: |
+          echo "Der Bot-Lauf ist fehlgeschlagen. Details stehen im Job 'Bot-Lauf (Papierkonto)'."
+          exit 1
+
+      - name: Fehler bei der Veröffentlichung melden
+        if: needs.trade.outputs.has_status == 'true' && needs.deploy.result != 'success'
+        run: |
+          echo "Die Statusseite konnte nicht veröffentlicht werden (Ergebnis: ${{ needs.deploy.result }})."
+          exit 1
+
+      - name: Erfolg melden
+        run: echo "Bot-Lauf und Statusseite waren erfolgreich."
