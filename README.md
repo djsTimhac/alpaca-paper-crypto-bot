@@ -29,7 +29,7 @@ Es gibt keinen eigenen Server, keine Datenbank und keinen gespeicherten Zustand 
 2. **Kurzdaten holen:** 15-Minuten-Kerzen für BTC/USD, ETH/USD und SOL/USD. Die laufende Kerze wird ignoriert; SMA 20/50 nutzen nur abgeschlossene Kerzen. Bei weniger als 50 Kerzen gibt es für das Symbol kein Signal.
 3. **Ausstiege zuerst:** Für jede Position im Strategie-Universum wird geprüft: Stop-Loss (−4 %), Gewinnmitnahme (+6 %), Verkaufssignal (SMA 20 < SMA 50). Der aktuelle Positionspreis aus Alpaca wird dabei mit dem Einstiegspreis verglichen. Ein `market`-Verkauf mit `time_in_force=gtc` schließt die ganze Position.
 4. **Einstiege danach:** Symbole mit Kaufsignal werden nur gekauft, wenn keine Pause aktiv ist, ein Platz frei ist, keine offene Order im Symbol existiert und genug Cash vorhanden ist. Das Ordervolumen ist auf 5 % des Kontostands begrenzt (Menge auf 9 Nachkommastellen abgerundet, Mindestgröße 10 $).
-5. **Ergebnis:** Nach dem Handel wird der Zustand frisch aus Alpaca gelesen. Der Lauf schreibt `docs/status.json` für die Statusseite (ohne Secrets, ohne Kontonummer) und beendet sich mit Code 1, wenn eine Order abgelehnt wurde oder ein Fehler auftrat.
+5. **Ergebnis:** Nach dem Handel wird der Zustand frisch aus Alpaca gelesen. Der Lauf schreibt `docs/status.json` für die Statusseite (ohne Secrets, ohne Kontonummer) und beendet sich mit Code 1, wenn eine Order abgelehnt wurde oder ein Fehler auftrat. Auch bei einem Lauf mit Fehlern wird die Statusdatei geschrieben (mit `last_run.ok = false`); der Workflow veröffentlicht sie dann samt Fehlerhinweis und markiert den Actions-Lauf am Ende trotzdem rot.
 
 ### Verhalten in Sonderfällen
 
@@ -70,13 +70,13 @@ Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, 
 
 - **Actions → Paper-Trading-Bot → Run workflow → Run workflow** startet einen Lauf sofort.
 - Der Zeitplan (`cron: "*/15 * * * *"`, UTC) läuft danach automatisch auf dem Branch `main`. Der erste geplante Lauf kommt zur nächsten Viertelstunde.
-- Der Workflow ist bereits aktiviert. Ohne die beiden Secrets schlägt der Bot-Lauf mit einer klaren Meldung fehl und setzt keine Orders.
+- Der Workflow ist bereits aktiviert. Ohne die beiden Secrets schlägt der Bot-Lauf mit einer klaren Meldung fehl, setzt keine Orders und markiert den Lauf rot.
 
 ### 4. Statusseite (GitHub Pages)
 
 - **Settings → Pages** ist auf **Source: GitHub Actions** eingestellt. Die Seite wird nach jedem erfolgreichen Bot-Lauf mit veröffentlicht.
 - URL: <https://djstimhac.github.io/alpaca-paper-crypto-bot/>
-- Bis zum ersten erfolgreichen Lauf zeigt die Seite einen Hinweis, wie man den Workflow startet.
+- Bis zum ersten Lauf, der eine Statusdatei erzeugt, ist die URL noch nicht erreichbar (GitHub liefert dann 404). Ohne die beiden Secrets entsteht keine Statusdatei. Order-Fehler erscheinen auf der Seite als roter Hinweis „Letzter Lauf mit Fehlern“, sobald die Seite einmal veröffentlicht ist.
 
 ## Dateien
 
@@ -90,7 +90,7 @@ Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, 
 | `test_bot.py` | End-to-End- und CLI-Tests; `python test_bot.py` startet die gesamte Testsuite |
 | `test_units.py` | Unit-Tests für Strategie, Papierendpunkt-Sperre, Client-Schutz und Backtest |
 | `test_support.py` | Lokaler Fake-Alpaca-Server und Testhilfen (kein echtes Konto nötig) |
-| `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Zeitplan alle 15 Minuten + manueller Start + Pages |
+| `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Zeitplan alle 15 Minuten, manueller Start, Statusseite veröffentlichen (auch bei Bot-Fehlern), Lauf bei Fehlern rot |
 | `docs/` | Statusseite (`index.html`, `style.css`, `app.js`, `favicon.svg`); `status.json` wird pro Lauf erzeugt |
 | `requirements.txt` | Python-Abhängigkeit (`requests`) |
 
@@ -129,7 +129,7 @@ python bot.py
 - **Je Markt:** Trades, Gewinne, Verluste, Trefferquote, P&L, Ø P&L je Trade.
 - **Abgeschlossene Trades:** Kauf-/Verkaufszeit (UTC), Menge, Kurse, P&L, Grund (Stop-Loss, Gewinnmitnahme, Verkaufssignal, Backtest-Ende).
 
-**Annahmen:** Signale und Signal-Ausstiege zum Schlusskurs der Kerze; Stop-Loss und Gewinnmitnahme über Hoch/Tief der Kerze, bei gleichzeitigem Treffer hat der Stop-Loss Vorrang; Lücken werden zum Eröffnungskurs gefüllt; keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen; Pausen sperren nur neue Käufe. Die Pause wird wie im Live-Bot aus der FIFO-Trade-Historie abgeleitet. Vergangene Ergebnisse sagen nichts über zukünftige Entwicklungen aus.
+**Annahmen:** Signale und Signal-Ausstiege zum Schlusskurs der Kerze; Stop-Loss und Gewinnmitnahme über Hoch/Tief der Kerze, bei gleichzeitigem Treffer hat der Stop-Loss Vorrang; Lücken werden zum Eröffnungskurs gefüllt; keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen; Pausen sperren nur neue Käufe; nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft). Die Pause wird wie im Live-Bot aus der FIFO-Trade-Historie abgeleitet. Vergangene Ergebnisse sagen nichts über zukünftige Entwicklungen aus.
 
 ## Grenzen und Hinweise
 

@@ -583,40 +583,13 @@ table.ledger tbody tr:hover td {
   color: var(--ink-faint);
 }
 
-/* --- Laden / Fehler / Fuß ------------------------------------------------ */
+/* --- Laden / Fuß --------------------------------------------------------- */
 .loading {
   margin-top: 28px;
-  font-size: 0.8rem;
-  color: var(--ink-soft);
-}
-
-.fatal {
-  margin-top: 28px;
-  padding: 22px 24px;
+  max-width: 82ch;
   font-size: 0.8rem;
   line-height: 1.7;
   color: var(--ink-soft);
-  background: rgba(255, 255, 255, 0.5);
-  border: 1px dashed var(--rule);
-}
-
-.fatal h2 {
-  margin: 0 0 8px;
-  font-family: var(--serif);
-  font-weight: 500;
-  font-size: 1.45rem;
-  color: var(--ink);
-}
-
-.fatal p {
-  margin: 0 0 8px;
-  max-width: 82ch;
-}
-
-.fatal-detail {
-  margin-top: 12px !important;
-  font-size: 0.7rem;
-  color: var(--ink-faint);
 }
 
 .footer {
