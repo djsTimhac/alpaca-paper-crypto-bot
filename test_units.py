@@ -261,10 +261,12 @@ class BacktestTests(unittest.TestCase):
     def test_pause_after_two_losses_blocks_entries_for_four_hours(self):
         start = datetime(2026, 11, 24, 0, 0, tzinfo=timezone.utc)
         # Aufwärmphase flach (100), dann minimaler Aufwärtstrend -> Einstieg bei 100,2 (Index 60).
-        # Kerzen 65 und 66 rauschen kurz mit dem Tief auf 95 (Stop-Loss), schließen aber bei 100,8,
-        # sodass das Kaufsignal bestehen bleibt. Danach flach bei 100,8.
+        # Kerze 65 rauscht mit dem Tief auf 95 (Stop-Loss) und schließt bei 100,8, sodass das
+        # Kaufsignal bestehen bleibt. Nach dem Ausstieg ist ein Wiedereinstieg erst zur nächsten
+        # Kerze möglich (wie im Live-Bot) – also bei Index 66 zu 100,8. Kerze 67 rauscht erneut
+        # auf 95 (zweiter Stop-Loss). Danach flach bei 100,8.
         closes = ([100.0] * 60 + [100.2, 100.4, 100.6, 100.8, 101.0, 100.8] + [100.8] * 34)
-        raw = raw_series(closes, start, lows={65: 95.0, 66: 95.0})
+        raw = raw_series(closes, start, lows={65: 95.0, 67: 95.0})
         window_end = start + timedelta(minutes=15 * len(closes))
         result = backtest.simulate(
             {"BTC/USD": raw},
@@ -286,10 +288,14 @@ class BacktestTests(unittest.TestCase):
         self.assertLess(first.realized_pl, 0)
         self.assertLess(second.realized_pl, 0)
 
-        crash_time = start + timedelta(minutes=15 * 66)      # Schlusszeit der ersten Crash-Kerze (Index 65)
-        second_crash_time = start + timedelta(minutes=15 * 67)  # Schlusszeit der zweiten Crash-Kerze (Index 66)
+        crash_time = start + timedelta(minutes=15 * 66)          # Schlusszeit von Kerze 65 (erster Stop-Loss)
+        reentry_time = start + timedelta(minutes=15 * 67)        # Schlusszeit von Kerze 66 (Wiedereinstieg)
+        second_crash_time = start + timedelta(minutes=15 * 68)   # Schlusszeit von Kerze 67 (zweiter Stop-Loss)
+        self.assertEqual(first.entry_time, start + timedelta(minutes=15 * 61))
         self.assertEqual(first.exit_time, crash_time)
-        self.assertEqual(second.entry_time, crash_time)      # nach Verlust 1 (Serie 1) sofort wieder rein
+        # Kein Wiedereinstieg in derselben Kerze wie der Stop-Loss (der Live-Bot kauft im selben Lauf nicht nach)
+        self.assertEqual(second.entry_time, reentry_time)
+        self.assertGreater(second.entry_time, first.exit_time)
         self.assertEqual(second.exit_time, second_crash_time)
 
         # Nach Verlust 2: 4 Stunden Pause für neue Einstiege, danach genau zum Pausenende wieder Einstieg
