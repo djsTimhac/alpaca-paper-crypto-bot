@@ -51,10 +51,6 @@ def display_symbol(symbol: Any) -> str:
     return str(symbol or "")
 
 
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def parse_utc(value: Any) -> datetime:
     if isinstance(value, datetime):
         dt = value
