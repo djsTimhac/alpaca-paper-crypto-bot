@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Lokal erzeugte Statusdatei (wird im Workflow frisch generiert und deployt)
+docs/status.json
+docs/status.json.tmp
+
+# Geheimnisse und Logs
+.env
+.env.*
+*.log
