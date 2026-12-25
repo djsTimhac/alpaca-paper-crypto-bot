@@ -52,6 +52,7 @@ from strategy import (
     is_open_order,
     iso_z,
     match_round_trips,
+    net_trade_pnl,
     normalize_symbol,
     parse_utc,
     position_target_notional,
@@ -329,7 +330,9 @@ def _run(
             slots_in_use = max(0, slots_in_use - 1)
             available_cash += filled_qty * filled_price
             if entry > 0 and filled_price > 0:
-                realized = (filled_price - entry) * filled_qty
+                # Netto nach Gebühren wie im Backtest: 0,25 % Verkaufsgebühr vom Erlös,
+                # Kaufgebühr steckt in der kleineren Coin-Menge (avg_entry_price = Preis vor Gebühr).
+                realized = net_trade_pnl(entry, filled_price, filled_qty)
                 pause = update_pause_with_trade(pause, realized, now)
                 if pause.active and pause.consecutive_losses >= LOSS_STREAK_LIMIT:
                     log(
