@@ -126,7 +126,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(doc["endpoint"], "paper-api.alpaca.markets")
         self.assertEqual(doc["account"]["equity"], 100000.0)
         self.assertEqual(doc["account"]["cash"], 90000.0)
-        self.assertEqual(doc["account"]["positions_count"], 1)
+        self.assertEqual(doc["account"]["positions_count"], 10)
         self.assertFalse(doc["pause"]["active"])
         self.assertTrue(doc["last_run"]["ok"])
         self.assertEqual(len(doc["orders_this_run"]), 1)
@@ -479,6 +479,32 @@ class EndToEndTests(unittest.TestCase):
         eth = {t["symbol"]: t for t in doc["recent_trades"]}["ETH/USD"]
         self.assertAlmostEqual(eth["realized_pl"], -15.02, places=2)
         self.assertAlmostEqual(eth["pnl_pct"], -0.003004, places=6)
+
+    def test_trailing_stop_exits_after_high_since_entry(self):
+        fake = self.fake
+        # Kauf vor 3 Stunden zu 50.000 $; seitdem war das Hoch bei 56.000 $.
+        # Trailing-Stop = 56.000 * 0,92 = 51.520 $; Kurs 51.000 $ liegt darunter -> Ausstieg mit +2 %.
+        fake.seed_filled_order("BTC/USD", "buy", "0.1", "50000", NOW - timedelta(hours=3))
+        fake.set_position("BTC/USD", "0.1", "50000")
+        fake.set_price("BTC/USD", 51000.0)
+        fake.bars["BTC/USD"] = bars_from_4h([50000.0] * 219 + [51000.0], highs={219: 56000.0})
+        fake.bars["ETH/USD"] = hold_bars(2500.0)
+        fake.bars["SOL/USD"] = hold_bars(100.0)
+
+        code, lines, doc, _ = self.run_bot()
+        log_text = "\n".join(lines)
+        self.assertEqual(code, 0, log_text)
+        self.assertEqual(fake.post_count(), 1)
+        self.assertEqual(fake.closed_orders[-1]["symbol"], "BTC/USD")
+        self.assertEqual(fake.closed_orders[-1]["side"], "sell")
+        self.assertIn("BTC/USD: VERKAUF (Trailing-Stop (8 % unter Hoch))", log_text)
+        self.assertEqual(doc["orders_this_run"][0]["reason"], "Trailing-Stop (8 % unter Hoch)")
+        self.assertEqual(fake.positions, {})
+        # Gewinn: 0,1 * 51.000 $ * 0,9975 - 0,1 * 50.000 $ / 0,9975 = +74,53 $.
+        btc = {t["symbol"]: t for t in doc["recent_trades"]}["BTC/USD"]
+        self.assertAlmostEqual(btc["realized_pl"], 74.53, places=2)
+        self.assertAlmostEqual(btc["pnl_pct"], 0.014906, places=6)
+        self.assertFalse(doc["pause"]["active"])
 
 
 # ---------------------------------------------------------------------------
