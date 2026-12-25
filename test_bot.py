@@ -165,10 +165,13 @@ class EndToEndTests(unittest.TestCase):
         # Abgeschlossene Trades werden aus der Order-Historie rekonstruiert
         self.assertEqual(len(doc["recent_trades"]), 3)
         trades = {t["symbol"]: t for t in doc["recent_trades"]}
-        self.assertAlmostEqual(trades["ETH/USD"]["pnl_pct"], -0.04, places=6)
-        self.assertAlmostEqual(trades["SOL/USD"]["pnl_pct"], 0.06, places=6)
-        self.assertAlmostEqual(trades["ETH/USD"]["realized_pl"], -200.0, places=2)
-        self.assertAlmostEqual(trades["SOL/USD"]["realized_pl"], 300.0, places=2)
+        # Netto nach 0,25 % Gebühr je Kauf und Verkauf (FIFO aus der Order-Historie):
+        # ETH: 1,995 Coins * 2.400 $ * 0,9975 - 5.000 $ = -223,97 $ (-4,48 %)
+        # SOL: 49,875 Coins * 106 $ * 0,9975 - 5.000 $ = +273,53 $ (+5,47 %)
+        self.assertAlmostEqual(trades["ETH/USD"]["pnl_pct"], -0.044794, places=6)
+        self.assertAlmostEqual(trades["SOL/USD"]["pnl_pct"], 0.054706625, places=6)
+        self.assertAlmostEqual(trades["ETH/USD"]["realized_pl"], -223.97, places=2)
+        self.assertAlmostEqual(trades["SOL/USD"]["realized_pl"], 273.53, places=2)
         self.assertIn("VERKAUF (Stop-Loss (-4 %))", log_text)
         self.assertIn("VERKAUF (Gewinnmitnahme (+6 %))", log_text)
         self.assertIn("VERKAUF (Verkaufssignal (SMA 20 < SMA 50))", log_text)
@@ -396,6 +399,40 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("Verkaufssignal", doc["orders_this_run"][0]["reason"])
         self.assertTrue(doc["pause"]["active"])
         self.assertEqual(fake.positions, {})
+
+    def test_small_gross_winner_is_net_loss_and_triggers_pause_in_same_run(self):
+        fake = self.fake
+        # Erster Verlust in der Historie -> Verlustserie 1, noch keine Pause.
+        fake.seed_round_trip("BTC/USD", "0.1", "50000", "48000", NOW - timedelta(hours=2), NOW - timedelta(hours=1))
+        # Offene ETH-Position: +0,2 % Kursgewinn (brutto +9,98 $), nach 0,25 % Gebühr je Kauf und
+        # Verkauf aber ein Verlust -> zweiter Verlust in Folge löst die Pause noch im selben Lauf aus.
+        # Wie im Papierkonto: Die Kauforder über 2 ETH bringt nur 1,995 ETH (Kaufgebühr).
+        fake.seed_filled_order("ETH/USD", "buy", "2", "2500", NOW - timedelta(hours=2))
+        fake.set_position("ETH/USD", "1.995", "2500")
+        fake.set_price("ETH/USD", 2505.0)
+        fake.bars["BTC/USD"] = trend_bars(50000.0, "up", end_time=NOW)
+        fake.bars["ETH/USD"] = trend_bars(2505.0, "down", end_time=NOW)   # Verkaufssignal
+        fake.bars["SOL/USD"] = trend_bars(100.0, "up", end_time=NOW)      # Kaufsignal, aber Pause
+
+        code, lines, doc, _ = self.run_bot()
+        log_text = "\n".join(lines)
+        self.assertEqual(code, 0, log_text)
+        self.assertEqual(fake.post_count(), 1)                 # nur der ETH-Verkauf, kein neuer Kauf
+        self.assertEqual(fake.closed_orders[-1]["symbol"], "ETH/USD")
+        self.assertEqual(fake.closed_orders[-1]["side"], "sell")
+        self.assertIn("ETH/USD: VERKAUF (Verkaufssignal (SMA 20 < SMA 50))", log_text)
+        self.assertIn("→ Verlustserie 2/2: Pause bis", log_text)
+        self.assertIn("SOL/USD: Kaufsignal, aber Pause aktiv bis", log_text)
+        self.assertIn("BTC/USD: Kaufsignal, aber Pause aktiv bis", log_text)
+        self.assertNotIn("SOL/USD: KAUF", log_text)
+        self.assertTrue(doc["pause"]["active"])
+        self.assertEqual(doc["pause"]["consecutive_losses"], 2)
+        self.assertEqual(doc["pause"]["until"], iso_z(NOW + timedelta(hours=4)))
+        self.assertEqual([a["symbol"] for a in doc["orders_this_run"]], ["ETH/USD"])
+        # Historie und Sofort-Update rechnen gleich: 1,995 Coins * 2.505 $ * 0,9975 - 5.000 $ = -15,02 $.
+        eth = {t["symbol"]: t for t in doc["recent_trades"]}["ETH/USD"]
+        self.assertAlmostEqual(eth["realized_pl"], -15.02, places=2)
+        self.assertAlmostEqual(eth["pnl_pct"], -0.003004, places=6)
 
 
 # ---------------------------------------------------------------------------
