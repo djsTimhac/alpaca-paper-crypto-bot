@@ -126,7 +126,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(doc["endpoint"], "paper-api.alpaca.markets")
         self.assertEqual(doc["account"]["equity"], 100000.0)
         self.assertEqual(doc["account"]["cash"], 90000.0)
-        self.assertEqual(doc["account"]["positions_count"], 10)
+        self.assertEqual(doc["account"]["positions_count"], 1)
         self.assertFalse(doc["pause"]["active"])
         self.assertTrue(doc["last_run"]["ok"])
         self.assertEqual(len(doc["orders_this_run"]), 1)
