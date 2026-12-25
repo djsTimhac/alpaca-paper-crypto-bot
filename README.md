@@ -34,7 +34,7 @@ Es gibt keinen eigenen Server, keine Datenbank und keinen gespeicherten Zustand 
 ### Verhalten in Sonderfällen
 
 - **Pause:** Zwei Verlusttrades in Folge lösen eine Pause aus, die 4 Stunden nach dem auslösenden Verlust endet. Ein weiterer Verlust in Folge verlängert sie. Ein Gewinntrade setzt die Verlustserie zurück, beendet eine bereits ausgelöste Pause aber nicht vorzeitig. Während der Pause sind nur **neue Käufe** gesperrt; Stop-Loss, Gewinnmitnahme und Verkaufssignale laufen weiter, damit offene Positionen nicht ungeschützt bleiben.
-- **Woher kommt die Verlustserie?** Aus den gefüllten Orders der letzten 30 Tage (Käufe und Verkäufe werden je Symbol FIFO zu Round-Trips verrechnet), nicht aus einer lokalen Datei. Auch manuelle Trades des Kontos in BTC/USD, ETH/USD und SOL/USD zählen mit. Verkäufe ohne passenden Kauf im 30-Tage-Fenster werden ignoriert. Gebühren werden nicht verrechnet (Papierkonto).
+- **Woher kommt die Verlustserie?** Aus den gefüllten Orders der letzten 30 Tage (Käufe und Verkäufe werden je Symbol FIFO zu Round-Trips verrechnet), nicht aus einer lokalen Datei. Auch manuelle Trades des Kontos in BTC/USD, ETH/USD und SOL/USD zählen mit. Verkäufe ohne passenden Kauf im 30-Tage-Fenster werden ignoriert. Alpaca zieht auch im Papierkonto 0,25 % Gebühr je Krypto-Market-Order ab (Taker-Gebühr bei 30-Tage-Volumen unter 100.000 $): beim Kauf von der erhaltenen Coin-Menge, beim Verkauf vom USD-Erlös. Die Verlustserie nutzt die gefüllten Orders aus Alpaca; die Kaufgebühr steckt deshalb in der kleineren Coin-Menge, die Verkaufsgebühr wird nicht abgezogen.
 - **Offene Orders:** Hat ein Symbol bereits eine offene Order (z. B. ein manueller Limit-Verkauf), lässt der Bot dieses Symbol in diesem Lauf unangetastet, um keine Doppelorders zu erzeugen. Offene Kauforders auf Symbole ohne Position belegen einen der drei Plätze.
 - **Fremde Positionen:** Positionen außerhalb der drei Märkte (z. B. LINK/USD) werden nicht verwaltet, zählen aber zum Limit von drei offenen Positionen. Die Statusseite kennzeichnet sie als „extern“.
 - **Stop-Loss-Takt:** Der Bot prüft die Regeln bei jedem Lauf, also alle 15 Minuten. Der Taktgeber startet ihn jede Viertelstunde; GitHub kann den Start um Sekunden bis wenige Minuten verzögern. Der Stop-Loss ist kein intraday beim Broker hinterlegter Stop; zwischen zwei Läufen kann der Kurs über die 4 % hinausfallen. Im Backtest werden Stop und Ziel dagegen innerhalb jeder Kerze über Hoch/Tief geprüft.
@@ -89,7 +89,7 @@ Den 15-Minuten-Takt liefert der Workflow **Bot-Taktgeber (alle 15 Minuten)** (`t
 | `bot.py` | Ein kompletter Bot-Lauf: Daten holen, Regeln prüfen, Orders setzen, Status schreiben |
 | `strategy.py` | Regeln und Berechnungen (SMA, Signale, Positionsgröße, FIFO-Round-Trips, Pause) |
 | `alpaca_client.py` | Alpaca-Client mit Papierendpunkt-Sperre, Kursdaten und Orderaufgabe |
-| `backtest.py` | Backtest über die letzten 30 Tage (Standard) mit Tabellenausgabe |
+| `backtest.py` | Backtest über die letzten 30 Tage (Standard) mit Tabellenausgabe und 0,25 % Gebühr je Kauf/Verkauf |
 | `formatting.py` | Zahlenformat (deutsch) und Tabellen für Logs und Backtest |
 | `test_bot.py` | End-to-End- und CLI-Tests; `python test_bot.py` startet die gesamte Testsuite |
 | `test_units.py` | Unit-Tests für Strategie, Papierendpunkt-Sperre, Client-Schutz und Backtest |
@@ -131,12 +131,12 @@ python bot.py
 
 `python backtest.py` lädt 32 Tage 15-Minuten-Kerzen (30 Tage Handelsfenster + 2 Tage Aufwärmphase für SMA 50) und wendet dieselben Regeln an. Die Ausgabe enthält:
 
-- **Gesamtergebnis:** Endkapital, Rendite, Trades, Gewinne/Verluste, Trefferquote, Profitfaktor, max. Drawdown, Anzahl Pausen.
+- **Gesamtergebnis:** Endkapital, Rendite, Trades, Gewinne/Verluste, Trefferquote, Profitfaktor, max. Drawdown, Anzahl Pausen, gezahlte Gebühren.
 - **Buy & Hold im Vergleich:** BTC/USD, ETH/USD, SOL/USD, gleichgewichtet und die Strategie.
 - **Je Markt:** Trades, Gewinne, Verluste, Trefferquote, P&L, Ø P&L je Trade.
 - **Abgeschlossene Trades:** Kauf-/Verkaufszeit (UTC), Menge, Kurse, P&L, Grund (Stop-Loss, Gewinnmitnahme, Verkaufssignal, Backtest-Ende).
 
-**Annahmen:** Signale und Signal-Ausstiege zum Schlusskurs der Kerze; Stop-Loss und Gewinnmitnahme über Hoch/Tief der Kerze, bei gleichzeitigem Treffer hat der Stop-Loss Vorrang; Lücken werden zum Eröffnungskurs gefüllt; keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen; Pausen sperren nur neue Käufe; nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft). Die Pause wird wie im Live-Bot aus der FIFO-Trade-Historie abgeleitet. Vergangene Ergebnisse sagen nichts über zukünftige Entwicklungen aus.
+**Annahmen:** Signale und Signal-Ausstiege zum Schlusskurs der Kerze; Stop-Loss und Gewinnmitnahme über Hoch/Tief der Kerze, bei gleichzeitigem Treffer hat der Stop-Loss Vorrang (die Schwellen bleiben preisbasiert wie im Live-Bot); Lücken werden zum Eröffnungskurs gefüllt; **0,25 % Gebühr je Kauf und Verkauf wie im Papierkonto** (Alpaca-Taker-Gebühr bei 30-Tage-Volumen unter 100.000 $; beim Kauf von der erhaltenen Coin-Menge, beim Verkauf vom USD-Erlös abgezogen); die Buy-&-Hold-Benchmark rechnet ohne Gebühren; kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen (mit Verkaufsgebühr); Pausen sperren nur neue Käufe; nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft). Die Pause wird im Backtest aus den Netto-Ergebnissen nach Gebühren abgeleitet (im Live-Bot aus der FIFO-Trade-Historie, siehe oben). Vergangene Ergebnisse sagen nichts über zukünftige Entwicklungen aus.
 
 ## Grenzen und Hinweise
 
