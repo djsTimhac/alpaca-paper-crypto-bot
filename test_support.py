@@ -22,6 +22,7 @@ from requests.adapters import HTTPAdapter
 from alpaca_client import AlpacaPaperClient
 from strategy import (
     SYMBOLS,
+    Bar,
     RoundTrip,
     display_symbol,
     format_decimal,
@@ -393,6 +394,76 @@ def flat_bars(price: float, n: int = 60, end_time: datetime = NOW) -> list[dict]
 
 def forming_bar(start: datetime, price: float = 1.0) -> dict:
     return {"t": iso_z(start), "o": price, "h": price, "l": price, "c": price, "v": 1.0}
+
+
+FOUR_HOURS = timedelta(hours=4)
+
+
+def closes_buy(end_price: float, n: int = 220, jump: float = 1.08) -> list[float]:
+    """4h-Schlusskurse: flache Basis, letzte Kerze springt über das Hoch der letzten 20 Kerzen (BUY)."""
+    base = round(end_price / jump, 6)
+    return [base] * (n - 1) + [round(end_price, 6)]
+
+
+def closes_sell(end_price: float, n: int = 220, drop: float = 0.98) -> list[float]:
+    """4h-Schlusskurse: flache Basis, letzte Kerze fällt unter das Tief der letzten 20 Kerzen (SELL)."""
+    base = round(end_price / drop, 6)
+    return [base] * (n - 1) + [round(end_price, 6)]
+
+
+def closes_rise(end_price: float, n: int = 220, step_pct: float = 0.002) -> list[float]:
+    """4h-Schlusskurse in gleichmäßigem Aufwärtstrend: jede Kerze ist ein Ausbruch (BUY), solange genug Kerzen da sind."""
+    return [round(end_price * (1.0 - step_pct * (n - 1 - i)), 6) for i in range(n)]
+
+
+def signal_bars(closes: list[float], end_time: datetime = NOW, highs: dict[int, float] | None = None, lows: dict[int, float] | None = None) -> list[Bar]:
+    """4-Stunden-Kerzen für Signal-Tests; die letzte Kerze schließt genau bei end_time."""
+    n = len(closes)
+    bars: list[Bar] = []
+    prev = closes[0]
+    for i, close in enumerate(closes):
+        close_t = end_time - FOUR_HOURS * (n - 1 - i)
+        open_ = prev if i > 0 else close
+        high = max(open_, close)
+        low = min(open_, close)
+        if highs and i in highs:
+            high = max(high, float(highs[i]))
+        if lows and i in lows:
+            low = min(low, float(lows[i]))
+        bars.append(Bar(t=close_t - FOUR_HOURS, open=open_, high=high, low=low, close=close, volume=1.0))
+        prev = close
+    return bars
+
+
+def bars_from_4h(closes: list[float], end_time: datetime = NOW, highs: dict[int, float] | None = None, lows: dict[int, float] | None = None) -> list[dict]:
+    """15-Minuten-Kerzen zu einer 4-Stunden-Reihe; die letzte Kerze schließt genau bei end_time.
+
+    Jede 4-Stunden-Kerze besteht aus 16 15-Minuten-Kerzen: die ersten 15 bleiben flach auf dem
+    Eröffnungskurs, die letzte läuft zum Schlusskurs (mit optionalem Hoch/Tief). Aggregiert
+    ergeben sie dieselben 4-Stunden-Kerzen wie ``signal_bars``.
+    """
+    out: list[dict] = []
+    n = len(closes)
+    prev = closes[0]
+    for i, close in enumerate(closes):
+        close_t = end_time - FOUR_HOURS * (n - 1 - i)
+        bucket_start = close_t - FOUR_HOURS
+        open_ = prev if i > 0 else close
+        high = max(open_, close)
+        low = min(open_, close)
+        if highs and i in highs:
+            high = max(high, float(highs[i]))
+        if lows and i in lows:
+            low = min(low, float(lows[i]))
+        for k in range(16):
+            t = bucket_start + timedelta(minutes=15 * k)
+            if k < 15:
+                o = c = h = l = open_
+            else:
+                o, c, h, l = open_, close, high, low
+            out.append({"t": iso_z(t), "o": o, "h": h, "l": l, "c": c, "v": 1.0})
+        prev = close
+    return out
 
 
 def raw_series(closes: list[float], start: datetime, lows: dict[int, float] | None = None, highs: dict[int, float] | None = None) -> list[dict]:
