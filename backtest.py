@@ -7,6 +7,7 @@ Verwendet dieselben Regeln wie bot.py:
 - 5 % des Kontostands pro Position, max. 3 offene Positionen, kein Hebel
 - Stop-Loss -4 %, Gewinnmitnahme +6 % (im Backtest über High/Low der Kerze)
 - 4 Stunden Pause für neue Käufe nach 2 Verlusttrades in Folge
+- 0,25 % Alpaca-Gebühr je Kauf und Verkauf (Taker-Gebühr, auch im Papierkonto)
 """
 
 from __future__ import annotations
@@ -47,6 +48,11 @@ from strategy import (
     clean_bars,
 )
 
+# Alpaca-Taker-Gebühr für Krypto in Stufe 1 (30-Tage-Volumen unter 100.000 $).
+# Sie fällt auch im Papierkonto an: Beim Kauf wird sie von der erhaltenen Coin-Menge
+# abgezogen, beim Verkauf vom USD-Erlös.
+TAKER_FEE_RATE = Decimal("0.0025")
+
 
 @dataclass
 class BacktestTrade:
@@ -59,6 +65,8 @@ class BacktestTrade:
     realized_pl: Decimal
     pnl_pct: Decimal
     reason: str
+    cost_basis: Decimal = Decimal("0")
+    fees: Decimal = Decimal("0")
 
 
 @dataclass
@@ -69,6 +77,8 @@ class OpenPosition:
     entry_time: datetime
     stop_price: Decimal
     take_profit_price: Decimal
+    cost_basis: Decimal
+    buy_fee: Decimal
 
 
 @dataclass
@@ -85,6 +95,7 @@ class BacktestResult:
     bars_per_symbol: dict[str, int] = field(default_factory=dict)
     buy_hold: dict[str, float | None] = field(default_factory=dict)
     equal_weight_buy_hold: float | None = None
+    fee_rate: Decimal = Decimal("0")
 
 
 def _dec(value: Any) -> Decimal:
@@ -102,8 +113,16 @@ def simulate(
     window_end: datetime,
     start_equity: Decimal = Decimal("100000"),
     symbols: Sequence[str] = SYMBOLS,
+    fee_rate: Decimal = TAKER_FEE_RATE,
 ) -> BacktestResult:
-    """Backtest-Logik ohne Netzwerk. Handelsfenster: [window_start, window_end] nach Kerzenschluss."""
+    """Backtest-Logik ohne Netzwerk. Handelsfenster: [window_start, window_end] nach Kerzenschluss.
+
+    ``fee_rate`` ist die Gebühr je Kauf und Verkauf (Standard: Alpaca-Taker-Gebühr 0,25 %).
+    """
+    if isinstance(fee_rate, float):
+        fee_rate = Decimal(str(fee_rate))
+    if not (Decimal("0") <= fee_rate < Decimal("1")):
+        raise ValueError("fee_rate muss zwischen 0 und 1 liegen")
     syms = [s for s in symbols if s in raw_bars]
     bars_by_sym: dict[str, list[Bar]] = {
         s: clean_bars(raw_bars.get(s) or [], window_end) for s in syms
@@ -139,9 +158,11 @@ def simulate(
     def close_position(sym: str, exit_price: Decimal, exit_time: datetime, reason: str, *, affects_pause: bool = True) -> None:
         nonlocal cash, loss_streak, pause_until, pause_count
         pos = positions.pop(sym)
-        proceeds = pos.qty * exit_price
+        gross = pos.qty * exit_price
+        sell_fee = gross * fee_rate
+        proceeds = gross - sell_fee
         cash += proceeds
-        pnl = proceeds - pos.qty * pos.entry_price
+        pnl = proceeds - pos.cost_basis
         trades.append(
             BacktestTrade(
                 symbol=sym,
@@ -151,8 +172,10 @@ def simulate(
                 entry_time=pos.entry_time,
                 exit_time=exit_time,
                 realized_pl=pnl,
-                pnl_pct=(exit_price - pos.entry_price) / pos.entry_price,
+                pnl_pct=pnl / pos.cost_basis if pos.cost_basis > 0 else Decimal("0"),
                 reason=reason,
+                cost_basis=pos.cost_basis,
+                fees=pos.buy_fee + sell_fee,
             )
         )
         if not affects_pause:
@@ -232,9 +255,14 @@ def simulate(
             budget = min(target, cash)
             if budget < MIN_ORDER_NOTIONAL_USD:
                 continue
-            qty = (budget / price).quantize(QTY_STEP, rounding=ROUND_DOWN)
-            cost = qty * price
-            if qty <= 0 or cost < MIN_ORDER_NOTIONAL_USD:
+            # Wie im Live-Bot: Ordermenge aus dem Budget; Alpaca zieht die Gebühr von der
+            # erhaltenen Coin-Menge ab, deshalb kommt netto weniger Coin an.
+            qty_ordered = (budget / price).quantize(QTY_STEP, rounding=ROUND_DOWN)
+            cost = qty_ordered * price
+            if qty_ordered <= 0 or cost < MIN_ORDER_NOTIONAL_USD:
+                continue
+            qty = (qty_ordered * (Decimal("1") - fee_rate)).quantize(QTY_STEP, rounding=ROUND_DOWN)
+            if qty <= 0:
                 continue
             cash -= cost
             positions[s] = OpenPosition(
@@ -244,6 +272,8 @@ def simulate(
                 entry_time=close_time,
                 stop_price=price * (Decimal("1") - STOP_LOSS_PCT),
                 take_profit_price=price * (Decimal("1") + TAKE_PROFIT_PCT),
+                cost_basis=cost,
+                buy_fee=cost - qty * price,
             )
 
         # 3) Kontostand am Kerzenschluss und Drawdown fortschreiben
@@ -289,6 +319,7 @@ def simulate(
         bars_per_symbol={s: len(window_bars[s]) for s in syms},
         buy_hold=buy_hold,
         equal_weight_buy_hold=(sum(valid) / len(valid)) if valid else None,
+        fee_rate=fee_rate,
     )
 
 
@@ -310,6 +341,7 @@ def _trade_stats(trades: Sequence[BacktestTrade]) -> dict[str, Any]:
         "avg_pct": (
             float(sum((t.pnl_pct for t in trades), Decimal("0")) / len(trades)) if trades else None
         ),
+        "fees": sum((t.fees for t in trades), Decimal("0")),
     }
 
 
@@ -335,9 +367,10 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     )
     lines.append(f"Daten        : {bars_text}")
     lines.append(f"Startkapital : {fmt_usd(start)}")
+    fee_text = fmt_pct(float(result.fee_rate), sign=False)
     lines.append(
         "Regeln       : 5 % pro Position · max. 3 Positionen · kein Hebel · "
-        "Stop-Loss -4 % · Gewinnmitnahme +6 % · 4 h Pause nach 2 Verlusten"
+        f"Stop-Loss -4 % · Gewinnmitnahme +6 % · {fee_text} Gebühr je Kauf/Verkauf · 4 h Pause nach 2 Verlusten"
     )
     lines.append("")
 
@@ -353,7 +386,8 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
         ["Profitfaktor", fmt_number(stats["profit_factor"]) if stats["profit_factor"] is not None else "–"],
         ["Max. Drawdown (Kerzenschluss)", fmt_pct(result.max_drawdown) if result.max_drawdown else "0,00 %"],
         [f"Pausen ({int(PAUSE_DURATION.total_seconds() // 3600)} h)", str(result.pause_count)],
-        ["Gebühren / Slippage", "nicht modelliert"],
+        [f"Gezahlte Gebühren ({fee_text} je Kauf/Verkauf)", fmt_usd(stats["fees"])],
+        ["Slippage", "nicht modelliert"],
     ]
     lines.append(render_table(["Kennzahl", "Wert"], summary_rows, ["l", "r"]))
     lines.append("")
@@ -426,9 +460,11 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     lines.append("- Signale und Ausstiege per Signal werden zum Schlusskurs der 15-Minuten-Kerze ausgeführt.")
     lines.append("- Stop-Loss und Gewinnmitnahme werden über Hoch/Tief der Kerze geprüft; trifft beides zu,")
     lines.append("  hat der Stop-Loss Vorrang (pessimistisch). Lücken werden zum Eröffnungskurs gefüllt.")
-    lines.append("- Keine Gebühren, kein Slippage; offene Positionen werden am Ende zum letzten Schlusskurs geschlossen.")
+    lines.append(f"- Gebühr: {fee_text} je Kauf und Verkauf (Alpaca-Taker-Gebühr, auch im Papierkonto). Beim Kauf")
+    lines.append("  wird sie von der erhaltenen Coin-Menge abgezogen, beim Verkauf vom USD-Erlös. Kein Slippage.")
+    lines.append("- Offene Positionen werden am Ende zum letzten Schlusskurs geschlossen (mit Verkaufsgebühr).")
     lines.append("- Während einer Pause sind nur neue Käufe gesperrt; Stop-Loss, Gewinnmitnahme und")
-    lines.append("  Verkaufssignale laufen weiter. Order-Historie für die Verlustserie: FIFO wie im Live-Bot.")
+    lines.append("  Verkaufssignale laufen weiter. Die Verlustserie kommt aus den abgeschlossenen Trades (netto nach Gebühren).")
     lines.append("- Nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich")
     lines.append("  (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft).")
     lines.append("- Vergangene Ergebnisse sind keine Garantie für zukünftige Entwicklungen. Nur Spielgeld.")
