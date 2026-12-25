@@ -27,6 +27,12 @@ MIN_ORDER_NOTIONAL_USD = Decimal("10")      # Alpaca-Mindestgröße für USD-Kry
 QTY_STEP = Decimal("0.000000001")           # max. 9 Nachkommastellen bei Krypto
 HISTORY_LOOKBACK = timedelta(days=30)       # Order-Historie für Verlustserie/FIFO
 
+# --- Gebühren (Alpaca Krypto) ------------------------------------------------
+# Alpaca-Taker-Gebühr für Krypto in Stufe 1 (30-Tage-Volumen unter 100.000 $).
+# Sie fällt auch im Papierkonto an: Beim Kauf wird sie von der erhaltenen Coin-Menge
+# abgezogen, beim Verkauf vom USD-Erlös. Market-Orders sind Taker-Orders.
+TAKER_FEE_RATE = Decimal("0.0025")
+
 BUY, SELL, HOLD = "BUY", "SELL", "HOLD"
 
 CLOSED_ORDER_STATUSES = frozenset(
@@ -211,12 +217,61 @@ class RoundTrip:
     pnl_pct: Decimal
 
 
-def match_round_trips(orders: Iterable[Mapping[str, Any]], symbols: Sequence[str] = SYMBOLS) -> list[RoundTrip]:
+def net_buy_quantity(filled_qty: Any, fee_rate: Decimal = TAKER_FEE_RATE) -> Decimal:
+    """Coin-Menge nach der Alpaca-Kaufgebühr (auf 9 Nachkommastellen abgerundet).
+
+    Alpaca zieht die Gebühr beim Kauf von der erhaltenen Coin-Menge ab: ``filled_qty``
+    der Order ist die Menge vor Gebühr, gutgeschrieben werden ``filled_qty * (1 - Gebühr)``.
+    """
+    qty = Decimal(str(filled_qty))
+    return (qty * (Decimal("1") - fee_rate)).quantize(QTY_STEP, rounding=ROUND_DOWN)
+
+
+def net_sell_proceeds(qty: Any, price: Any, fee_rate: Decimal = TAKER_FEE_RATE) -> Decimal:
+    """USD-Erlös nach Abzug der Alpaca-Verkaufsgebühr."""
+    gross = Decimal(str(qty)) * Decimal(str(price))
+    return gross * (Decimal("1") - fee_rate)
+
+
+def net_trade_pnl(entry_price: Any, exit_price: Any, qty: Any, fee_rate: Decimal = TAKER_FEE_RATE) -> Decimal:
+    """Netto-Ergebnis in USD nach 0,25 % Gebühr je Kauf und Verkauf (wie im Backtest).
+
+    ``entry_price`` ist der Füllpreis des Kaufs vor Gebühr (Alpacas ``avg_entry_price``),
+    ``exit_price`` der Füllpreis des Verkaufs und ``qty`` die verkaufte Coin-Menge (netto
+    nach Kaufgebühr). Der Kauf kostete ``qty * entry_price / (1 - fee_rate)``, der Verkauf
+    bringt ``net_sell_proceeds(qty, exit_price, fee_rate)``.
+    """
+    if isinstance(fee_rate, float):
+        fee_rate = Decimal(str(fee_rate))
+    if not (Decimal("0") <= fee_rate < Decimal("1")):
+        raise ValueError("fee_rate muss zwischen 0 und 1 liegen")
+    entry = Decimal(str(entry_price))
+    amount = Decimal(str(qty))
+    cost_basis = amount * entry / (Decimal("1") - fee_rate)
+    proceeds = net_sell_proceeds(amount, exit_price, fee_rate)
+    return proceeds - cost_basis
+
+
+def match_round_trips(
+    orders: Iterable[Mapping[str, Any]],
+    symbols: Sequence[str] = SYMBOLS,
+    *,
+    fee_rate: Decimal = TAKER_FEE_RATE,
+) -> list[RoundTrip]:
     """Gefüllte Orders FIFO zu abgeschlossenen Trades (Buy -> Sell) verrechnen.
 
     Grundlage ist ausschließlich die Order-Historie aus Alpaca. Verkäufe ohne passenden
     Kauf im Zeitfenster (z. B. Position älter als 30 Tage) werden ignoriert.
+
+    Gebühren wie im Backtest und im Papierkonto: ``filled_qty`` der Kauforder ist die
+    Menge vor Gebühr, bezahlt wird ``filled_qty * filled_avg_price``, gutgeschrieben
+    werden 0,25 % weniger Coins. Vom Verkaufs-Erlös werden 0,25 % abgezogen.
+    ``realized_pl`` und ``pnl_pct`` sind daher netto nach beiden Gebühren.
     """
+    if isinstance(fee_rate, float):
+        fee_rate = Decimal(str(fee_rate))
+    if not (Decimal("0") <= fee_rate < Decimal("1")):
+        raise ValueError("fee_rate muss zwischen 0 und 1 liegen")
     wanted = {normalize_symbol(s) for s in symbols}
     seen_ids: set[str] = set()
     fills: list[tuple[datetime, int, str, str, str, Decimal, Decimal]] = []
@@ -254,11 +309,16 @@ def match_round_trips(orders: Iterable[Mapping[str, Any]], symbols: Sequence[str
     trades: list[RoundTrip] = []
     for when, _rank, key, sym, side, qty, price in sorted(fills, key=lambda f: (f[0], f[1])):
         if side == "buy":
-            lots[key].append([qty, price, when])
+            net_qty = net_buy_quantity(qty, fee_rate)
+            if net_qty <= 0:
+                continue
+            # [netto Coins übrig, Kostenbasis in USD übrig, Einstiegszeit, Füllpreis vor Gebühr]
+            lots[key].append([net_qty, qty * price, when, price])
             continue
         remaining = qty
         matched_qty = Decimal("0")
         cost = Decimal("0")
+        entry_value = Decimal("0")
         entry_time: datetime | None = None
         queue = lots[key]
         while remaining > 0 and queue:
@@ -267,23 +327,34 @@ def match_round_trips(orders: Iterable[Mapping[str, Any]], symbols: Sequence[str
             if take <= 0:
                 queue.popleft()
                 continue
-            cost += take * lot[1]
+            if take == lot[0]:
+                part_cost = lot[1]
+                part_entry_value = lot[0] * lot[3]
+            else:
+                part_cost = lot[1] * take / lot[0]
+                part_entry_value = take * lot[3]
+            cost += part_cost
+            entry_value += part_entry_value
             matched_qty += take
             if entry_time is None:
                 entry_time = lot[2]
             lot[0] -= take
+            lot[1] -= part_cost
             remaining -= take
             if lot[0] <= 0:
                 queue.popleft()
         if matched_qty <= 0 or entry_time is None or cost <= 0:
             continue
-        proceeds = matched_qty * price
+        net_proceeds = net_sell_proceeds(qty, price, fee_rate)
+        # Bei Verkäufen ohne vollständige Deckung nur den passenden Anteil zurechnen.
+        matched_share = matched_qty / qty
+        proceeds = net_proceeds * matched_share
         pnl = proceeds - cost
         trades.append(
             RoundTrip(
                 symbol=sym,
                 qty=matched_qty,
-                entry_price=cost / matched_qty,
+                entry_price=entry_value / matched_qty,
                 exit_price=price,
                 entry_time=entry_time,
                 exit_time=when,
@@ -305,8 +376,9 @@ class PauseState:
 def compute_pause_state(trades: Sequence[RoundTrip], now: datetime) -> PauseState:
     """Pausenzustand aus der Trade-Historie ableiten.
 
-    Regel: Zwei Verlusttrades in Folge lösen eine Pause aus, die 4 Stunden nach dem
-    zweiten Verlust endet. Ein weiterer Verlust in Folge verlängert sie entsprechend.
+    Regel: Zwei Verlusttrades in Folge (Netto-Ergebnis nach Gebühren < 0) lösen eine
+    Pause aus, die 4 Stunden nach dem zweiten Verlust endet. Ein weiterer Verlust in
+    Folge verlängert sie entsprechend.
     Ein Gewinntrade setzt die Verlustserie zurück, beendet eine bereits ausgelöste
     Pause aber nicht vorzeitig (einmal ausgelöste Pause läuft ihre 4 Stunden).
     """
@@ -332,7 +404,10 @@ def compute_pause_state(trades: Sequence[RoundTrip], now: datetime) -> PauseStat
 
 
 def update_pause_with_trade(pause: PauseState, realized_pl: Decimal, exit_time: datetime) -> PauseState:
-    """Pausenzustand nach einem gerade ausgeführten Verkauf im selben Lauf fortschreiben."""
+    """Pausenzustand nach einem gerade ausgeführten Verkauf im selben Lauf fortschreiben.
+
+    ``realized_pl`` ist das Netto-Ergebnis nach Gebühren (wie in der Trade-Historie).
+    """
     pause_until = pause.pause_until
     if realized_pl < 0:
         streak = pause.consecutive_losses + 1
