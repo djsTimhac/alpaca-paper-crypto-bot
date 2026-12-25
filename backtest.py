@@ -44,14 +44,12 @@ from strategy import (
     STOP_LOSS_PCT,
     SYMBOLS,
     TAKE_PROFIT_PCT,
+    TAKER_FEE_RATE,
     Bar,
     clean_bars,
+    net_buy_quantity,
+    net_sell_proceeds,
 )
-
-# Alpaca-Taker-Gebühr für Krypto in Stufe 1 (30-Tage-Volumen unter 100.000 $).
-# Sie fällt auch im Papierkonto an: Beim Kauf wird sie von der erhaltenen Coin-Menge
-# abgezogen, beim Verkauf vom USD-Erlös.
-TAKER_FEE_RATE = Decimal("0.0025")
 
 
 @dataclass
@@ -159,8 +157,8 @@ def simulate(
         nonlocal cash, loss_streak, pause_until, pause_count
         pos = positions.pop(sym)
         gross = pos.qty * exit_price
-        sell_fee = gross * fee_rate
-        proceeds = gross - sell_fee
+        proceeds = net_sell_proceeds(pos.qty, exit_price, fee_rate)
+        sell_fee = gross - proceeds
         cash += proceeds
         pnl = proceeds - pos.cost_basis
         trades.append(
@@ -261,7 +259,7 @@ def simulate(
             cost = qty_ordered * price
             if qty_ordered <= 0 or cost < MIN_ORDER_NOTIONAL_USD:
                 continue
-            qty = (qty_ordered * (Decimal("1") - fee_rate)).quantize(QTY_STEP, rounding=ROUND_DOWN)
+            qty = net_buy_quantity(qty_ordered, fee_rate)
             if qty <= 0:
                 continue
             cash -= cost
@@ -464,7 +462,7 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     lines.append("  wird sie von der erhaltenen Coin-Menge abgezogen, beim Verkauf vom USD-Erlös. Kein Slippage.")
     lines.append("- Offene Positionen werden am Ende zum letzten Schlusskurs geschlossen (mit Verkaufsgebühr).")
     lines.append("- Während einer Pause sind nur neue Käufe gesperrt; Stop-Loss, Gewinnmitnahme und")
-    lines.append("  Verkaufssignale laufen weiter. Die Verlustserie kommt aus den abgeschlossenen Trades (netto nach Gebühren).")
+    lines.append("  Verkaufssignale laufen weiter. Die Verlustserie kommt aus den abgeschlossenen Trades (netto nach Gebühren, wie im Live-Bot).")
     lines.append("- Nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich")
     lines.append("  (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft).")
     lines.append("- Vergangene Ergebnisse sind keine Garantie für zukünftige Entwicklungen. Nur Spielgeld.")
