@@ -23,6 +23,7 @@ from strategy import (
     HOLD,
     SELL,
     SYMBOLS,
+    TAKER_FEE_RATE,
     clean_bars,
     compute_pause_state,
     compute_signal,
@@ -30,6 +31,7 @@ from strategy import (
     evaluate_exit,
     iso_z,
     match_round_trips,
+    net_trade_pnl,
     normalize_symbol,
     position_target_notional,
     quantity_for_notional,
@@ -113,6 +115,7 @@ class StrategyUnitTests(unittest.TestCase):
         self.assertIsNone(evaluate_exit(0, 100, SELL)[0])
 
     def test_round_trips_fifo(self):
+        # Reine FIFO-Logik ohne Gebühren (fee_rate=0), damit die Zuordnung der Lots exakt prüfbar ist.
         t0 = NOW - timedelta(hours=5)
         orders = [
             {"id": "b1", "symbol": "BTCUSD", "side": "buy", "filled_qty": "1", "filled_avg_price": "100", "filled_at": iso_z(t0)},
@@ -124,7 +127,7 @@ class StrategyUnitTests(unittest.TestCase):
             {"id": "x1", "symbol": "DOGE/USD", "side": "buy", "filled_qty": "100", "filled_avg_price": "1", "filled_at": iso_z(t0)},
             {"id": "x2", "symbol": "ETH/USD", "side": "sell", "filled_qty": "0", "filled_avg_price": "0", "status": "canceled", "filled_at": iso_z(t0)},
         ]
-        trades = match_round_trips(orders)
+        trades = match_round_trips(orders, fee_rate=Decimal("0"))
         self.assertEqual(len(trades), 2)
         first, second = trades
         self.assertEqual(first.symbol, "BTC/USD")
@@ -136,6 +139,59 @@ class StrategyUnitTests(unittest.TestCase):
         self.assertEqual(second.entry_price, Decimal("120"))
         self.assertEqual(second.realized_pl, Decimal("-5"))
         self.assertEqual(second.pnl_pct, Decimal("-5") / Decimal("60"))
+
+    def test_round_trips_deduct_buy_and_sell_fee_like_backtest(self):
+        t0 = NOW - timedelta(hours=5)
+
+        def orders_for(entry_price, exit_price, buy_time, sell_time):
+            return [
+                {"id": "b1", "symbol": "BTC/USD", "side": "buy", "filled_qty": "50", "filled_avg_price": str(entry_price), "filled_at": iso_z(buy_time)},
+                {"id": "s1", "symbol": "BTC/USD", "side": "sell", "filled_qty": "49.875", "filled_avg_price": str(exit_price), "filled_at": iso_z(sell_time)},
+            ]
+
+        # Gleiches Beispiel wie im Backtest: 5.000 $ Budget bei 100 $ = 50 Coins gekauft,
+        # 0,25 % Kaufgebühr -> 49,875 Coins gutgeschrieben; Verkauf bei 100 $ mit 0,25 % Gebühr.
+        trades = match_round_trips(orders_for("100", "100", t0, t0 + timedelta(hours=1)))
+        self.assertEqual(len(trades), 1)
+        trade = trades[0]
+        self.assertEqual(trade.qty, Decimal("49.875"))
+        self.assertEqual(trade.entry_price, Decimal("100"))
+        self.assertEqual(trade.exit_price, Decimal("100"))
+        self.assertEqual(trade.realized_pl, Decimal("-24.96875"))
+        self.assertEqual(trade.pnl_pct, Decimal("-24.96875") / Decimal("5000.00"))
+        self.assertEqual(
+            trade.realized_pl,
+            net_trade_pnl(Decimal("100"), Decimal("100"), Decimal("49.875")),
+        )
+        self.assertEqual(net_trade_pnl(Decimal("100"), Decimal("100"), Decimal("49.875"), fee_rate=Decimal("0")), Decimal("0"))
+
+        # Kleiner Bruttogewinn (+0,30 %) wird nach beiden Gebühren zum Verlust (Break-even ab ~ +0,50 %).
+        marginal_orders = []
+        for i, start in enumerate((NOW - timedelta(hours=3), NOW - timedelta(hours=1))):
+            marginal_orders += [
+                {"id": f"mb{i}", "symbol": "BTC/USD", "side": "buy", "filled_qty": "50", "filled_avg_price": "100", "filled_at": iso_z(start)},
+                {"id": f"ms{i}", "symbol": "BTC/USD", "side": "sell", "filled_qty": "49.875", "filled_avg_price": "100.30", "filled_at": iso_z(start + timedelta(hours=1))},
+            ]
+        with_fee = match_round_trips(marginal_orders)
+        without_fee = match_round_trips(marginal_orders, fee_rate=Decimal("0"))
+        self.assertEqual(len(with_fee), 2)
+        self.assertEqual(len(without_fee), 2)
+        expected_loss = Decimal("49.875") * Decimal("100.30") * (Decimal("1") - TAKER_FEE_RATE) - Decimal("5000")
+        self.assertEqual(with_fee[0].realized_pl, expected_loss)
+        self.assertLess(with_fee[0].realized_pl, 0)
+        self.assertGreater(without_fee[0].realized_pl, 0)
+        self.assertEqual(with_fee[1].realized_pl, expected_loss)
+        # Zwei solche Bruttogewinne sind netto zwei Verluste -> Pause (wie im Backtest).
+        state = compute_pause_state(with_fee, NOW)
+        self.assertEqual(state.consecutive_losses, 2)
+        self.assertTrue(state.active)
+        self.assertEqual(state.pause_until, NOW + timedelta(hours=4))
+        self.assertFalse(compute_pause_state(without_fee, NOW).active)
+
+        with self.assertRaises(ValueError):
+            match_round_trips(marginal_orders, fee_rate=Decimal("1"))
+        with self.assertRaises(ValueError):
+            net_trade_pnl(Decimal("100"), Decimal("100"), Decimal("49.875"), fee_rate=Decimal("1"))
 
     def test_pause_state_and_incremental_update(self):
         t = NOW
