@@ -11,16 +11,23 @@ from typing import Any, Iterable, Mapping, Sequence
 
 # --- Märkte und Signal -------------------------------------------------------
 SYMBOLS: tuple[str, ...] = ("BTC/USD", "ETH/USD", "SOL/USD")
-SMA_SHORT = 20
-SMA_LONG = 50
 BAR_MINUTES = 15
 BAR_INTERVAL = timedelta(minutes=BAR_MINUTES)
+SIGNAL_BAR_MINUTES = 240                    # Signale auf 4-Stunden-Kerzen
+SIGNAL_BAR_INTERVAL = timedelta(minutes=SIGNAL_BAR_MINUTES)
+SIGNAL_LOOKBACK = timedelta(days=40)        # 200 4h-Kerzen + Puffer für SMA 200/Ausbruch
+SMA_SHORT = 20
+SMA_LONG = 50
+TREND_SMA = 200                             # langer Trendfilter auf 4h-Kerzen (~33 Tage)
+BREAKOUT_BARS = 20                          # Einstieg: Schluss über Hoch der letzten 20 4h-Kerzen
+BREAKOUT_EXIT_BARS = 20                     # Ausstieg: Schluss unter Tief der letzten 20 4h-Kerzen
 
 # --- Risiko ------------------------------------------------------------------
-MAX_POSITION_PCT = Decimal("0.05")          # 5 % des Kontostands pro Position
+MAX_POSITION_PCT = Decimal("0.10")          # 10 % des Kontostands pro Position
 MAX_OPEN_POSITIONS = 3                      # max. 3 offene Positionen
-STOP_LOSS_PCT = Decimal("0.04")             # 4 % unter dem Einstieg
-TAKE_PROFIT_PCT = Decimal("0.06")           # +6 % Gewinnmitnahme
+STOP_LOSS_PCT = Decimal("0.08")             # 8 % unter dem Einstieg (Startwert des Trailing-Stops)
+TRAILING_STOP_PCT = Decimal("0.08")         # 8 % unter dem höchsten Kurs seit dem Einstieg
+TAKE_PROFIT_PCT = Decimal("0.25")           # +25 % Gewinnmitnahme
 LOSS_STREAK_LIMIT = 2                       # 2 Verlusttrades in Folge ...
 PAUSE_DURATION = timedelta(hours=4)         # ... pausieren 4 Stunden
 MIN_ORDER_NOTIONAL_USD = Decimal("10")      # Alpaca-Mindestgröße für USD-Kryptopaare
@@ -125,38 +132,115 @@ class SignalResult:
     price: float
     sma_short: float
     sma_long: float
+    sma_trend: float
+    breakout_high: float
+    breakout_low: float
     signal: str
     bars_used: int
     last_bar: datetime
 
 
-def compute_signal(symbol: str, bars: Sequence[Bar]) -> SignalResult | None:
-    """SMA 20 gegen SMA 50 auf den letzten abgeschlossenen Kerzen. None bei zu wenig Daten."""
-    if len(bars) < SMA_LONG:
-        return None
+def aggregate_signal_bars(bars: Iterable[Bar], now: datetime | None = None) -> list[Bar]:
+    """Abgeschlossene 15-Minuten-Kerzen zu 4-Stunden-Kerzen zusammenfassen.
+
+    Die 4-Stunden-Kerzen beginnen um 00:00, 04:00, 08:00, 12:00, 16:00 und 20:00 UTC.
+    Mit ``now`` werden unvollständige 4-Stunden-Kerzen verworfen.
+    """
+    step = int(SIGNAL_BAR_INTERVAL.total_seconds())
+    buckets: dict[int, list[float]] = {}
+    for bar in bars:
+        key = int(bar.t.timestamp()) // step * step
+        bucket = buckets.get(key)
+        if bucket is None:
+            buckets[key] = [bar.open, bar.high, bar.low, bar.close, bar.volume]
+        else:
+            bucket[1] = max(bucket[1], bar.high)
+            bucket[2] = min(bucket[2], bar.low)
+            bucket[3] = bar.close
+            bucket[4] += bar.volume
+    result: list[Bar] = []
+    for key in sorted(buckets):
+        o, h, l, c, v = buckets[key]
+        bar = Bar(
+            t=datetime.fromtimestamp(key, tz=timezone.utc),
+            open=o,
+            high=h,
+            low=l,
+            close=c,
+            volume=v,
+        )
+        if now is not None and bar.close_time > now:
+            continue
+        result.append(bar)
+    return result
+
+
+def _rolling_sma(values: Sequence[float], period: int) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    total = 0.0
+    for i, value in enumerate(values):
+        total += value
+        if i >= period:
+            total -= values[i - period]
+        if i >= period - 1:
+            result[i] = total / period
+    return result
+
+
+def compute_signal_series(symbol: str, bars: Sequence[Bar]) -> list[SignalResult | None]:
+    """Signal für jede 4-Stunden-Kerze aus 15-Minuten-Kerzen aggregiert (None bei zu wenig Kerzen).
+
+    Einstieg (BUY): Schlusskurs über dem Hoch der letzten 20 Kerzen, SMA 20 über SMA 50
+    und Schlusskurs über SMA 200. Ausstieg (SELL): Schlusskurs unter dem Tief der letzten
+    20 Kerzen. Sonst HALTEN.
+    """
+    n = len(bars)
+    results: list[SignalResult | None] = [None] * n
     closes = [b.close for b in bars]
-    short = sum(closes[-SMA_SHORT:]) / SMA_SHORT
-    long = sum(closes[-SMA_LONG:]) / SMA_LONG
-    if short > long:
-        signal = BUY
-    elif short < long:
-        signal = SELL
-    else:
-        signal = HOLD
-    return SignalResult(
-        symbol=symbol,
-        price=closes[-1],
-        sma_short=short,
-        sma_long=long,
-        signal=signal,
-        bars_used=len(bars),
-        last_bar=bars[-1].t,
-    )
+    short_series = _rolling_sma(closes, SMA_SHORT)
+    long_series = _rolling_sma(closes, SMA_LONG)
+    trend_series = _rolling_sma(closes, TREND_SMA)
+    for i in range(n):
+        short = short_series[i]
+        long = long_series[i]
+        trend = trend_series[i]
+        if short is None or long is None or trend is None or i < BREAKOUT_BARS:
+            continue
+        previous = bars[i - BREAKOUT_BARS:i]
+        breakout_high = max(b.high for b in previous)
+        breakout_low = min(b.low for b in previous[-BREAKOUT_EXIT_BARS:])
+        close = closes[i]
+        if close > breakout_high and short > long and close > trend:
+            signal = BUY
+        elif close < breakout_low:
+            signal = SELL
+        else:
+            signal = HOLD
+        results[i] = SignalResult(
+            symbol=symbol,
+            price=close,
+            sma_short=short,
+            sma_long=long,
+            sma_trend=trend,
+            breakout_high=breakout_high,
+            breakout_low=breakout_low,
+            signal=signal,
+            bars_used=i + 1,
+            last_bar=bars[i].t,
+        )
+    return results
+
+
+def compute_signal(symbol: str, bars: Sequence[Bar]) -> SignalResult | None:
+    """Signal der letzten 4-Stunden-Kerze. None bei zu wenig Daten (< 200 Kerzen)."""
+    if not bars:
+        return None
+    return compute_signal_series(symbol, bars)[-1]
 
 
 # --- Positionsgröße und Ausstiegsregeln --------------------------------------
 def position_target_notional(equity: Any) -> Decimal:
-    """5 % des Kontostands, auf Cent abgerundet."""
+    """10 % des Kontostands, auf Cent abgerundet."""
     try:
         eq = Decimal(str(equity))
     except (InvalidOperation, ValueError):
@@ -185,8 +269,29 @@ def format_decimal(value: Decimal) -> str:
     return text or "0"
 
 
-def evaluate_exit(entry_price: Any, current_price: Any, signal: str | None) -> tuple[str | None, Decimal]:
-    """Ausstiegsgrund prüfen. Reihenfolge: Stop-Loss, Gewinnmitnahme, Verkaufssignal."""
+def trailing_stop_price(entry_price: Any, peak_price: Any = None) -> Decimal:
+    """Aktueller Stop: 8 % unter dem Einstieg oder 8 % unter dem höchsten Kurs seit Einstieg."""
+    entry = Decimal(str(entry_price))
+    hard_stop = entry * (Decimal("1") - STOP_LOSS_PCT)
+    if peak_price is None:
+        return hard_stop
+    try:
+        peak = Decimal(str(peak_price))
+    except (InvalidOperation, ValueError):
+        return hard_stop
+    if peak <= entry:
+        return hard_stop
+    trail = peak * (Decimal("1") - TRAILING_STOP_PCT)
+    return max(hard_stop, trail)
+
+
+def evaluate_exit(
+    entry_price: Any,
+    current_price: Any,
+    signal: str | None,
+    peak_price: Any = None,
+) -> tuple[str | None, Decimal]:
+    """Ausstiegsgrund prüfen. Reihenfolge: Stop/Trailing, Gewinnmitnahme, Verkaufssignal."""
     try:
         entry = Decimal(str(entry_price))
         current = Decimal(str(current_price))
@@ -195,13 +300,77 @@ def evaluate_exit(entry_price: Any, current_price: Any, signal: str | None) -> t
     if entry <= 0 or current <= 0:
         return None, Decimal("0")
     change = (current - entry) / entry
-    if change <= -STOP_LOSS_PCT:
-        return "Stop-Loss (-4 %)", change
+    stop = trailing_stop_price(entry, peak_price)
+    if current <= stop:
+        try:
+            peak = Decimal(str(peak_price)) if peak_price is not None else entry
+        except (InvalidOperation, ValueError):
+            peak = entry
+        if peak > entry and stop > entry * (Decimal("1") - STOP_LOSS_PCT):
+            return "Trailing-Stop (8 % unter Hoch)", change
+        return "Stop-Loss (-8 %)", change
     if change >= TAKE_PROFIT_PCT:
-        return "Gewinnmitnahme (+6 %)", change
+        return "Gewinnmitnahme (+25 %)", change
     if signal == SELL:
-        return "Verkaufssignal (SMA 20 < SMA 50)", change
+        return "Verkaufssignal (4h-Tief gebrochen)", change
     return None, change
+
+
+def peak_price_since(bars: Iterable[Bar], since: datetime | None) -> float | None:
+    """Höchster Hochkurs der 15-Minuten-Kerzen ab ``since`` (für den Trailing-Stop)."""
+    if since is None:
+        return None
+    highs = [b.high for b in bars if b.t >= since]
+    return max(highs) if highs else None
+
+
+def open_entry_times(orders: Iterable[Mapping[str, Any]], symbols: Sequence[str] = SYMBOLS) -> dict[str, datetime]:
+    """Einstiegszeit des ältesten noch offenen Kauf-Lots je Symbol (FIFO), für den Trailing-Stop."""
+    wanted = {normalize_symbol(s) for s in symbols}
+    seen_ids: set[str] = set()
+    fills: list[tuple[datetime, int, str, str, Decimal]] = []
+    for order in orders or []:
+        if not isinstance(order, Mapping):
+            continue
+        oid = str(order.get("id") or "")
+        if oid:
+            if oid in seen_ids:
+                continue
+            seen_ids.add(oid)
+        key = normalize_symbol(order.get("symbol"))
+        if key not in wanted:
+            continue
+        side = str(order.get("side") or "").strip().lower()
+        if side not in ("buy", "sell"):
+            continue
+        try:
+            qty = Decimal(str(order.get("filled_qty") or "0"))
+        except (InvalidOperation, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        stamp = order.get("filled_at") or order.get("updated_at") or order.get("submitted_at") or order.get("created_at")
+        if not stamp:
+            continue
+        try:
+            when = parse_utc(stamp)
+        except ValueError:
+            continue
+        fills.append((when, 0 if side == "buy" else 1, key, side, qty))
+    lots: dict[str, deque[list[Any]]] = defaultdict(deque)
+    for when, _rank, key, side, qty in sorted(fills, key=lambda f: (f[0], f[1])):
+        if side == "buy":
+            lots[key].append([qty, when])
+            continue
+        remaining = qty
+        queue = lots[key]
+        while remaining > 0 and queue:
+            take = min(remaining, queue[0][0])
+            queue[0][0] -= take
+            remaining -= take
+            if queue[0][0] <= 0:
+                queue.popleft()
+    return {key: queue[0][1] for key, queue in lots.items() if queue}
 
 
 # --- Abgeschlossene Trades (FIFO) und Verlustserie ---------------------------

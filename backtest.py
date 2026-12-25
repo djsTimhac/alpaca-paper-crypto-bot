@@ -2,10 +2,12 @@
 """Backtest der Papierkonto-Strategie über die letzten N Tage (Standard: 30).
 
 Verwendet dieselben Regeln wie bot.py:
-- SMA 20 gegen SMA 50 auf 15-Minuten-Kerzen (nur abgeschlossene Kerzen)
-- Kauf bei SMA 20 > SMA 50, Verkauf bei SMA 20 < SMA 50
-- 5 % des Kontostands pro Position, max. 3 offene Positionen, kein Hebel
-- Stop-Loss -4 %, Gewinnmitnahme +6 % (im Backtest über High/Low der Kerze)
+- Signale auf 4-Stunden-Kerzen (aus 15-Minuten-Kerzen, nur abgeschlossene Kerzen):
+  Einstieg bei Schluss über dem Hoch der letzten 20 Kerzen, SMA 20 > SMA 50 und
+  Schluss über SMA 200; Ausstieg bei Schluss unter dem Tief der letzten 20 Kerzen.
+- 10 % des Kontostands pro Position, max. 3 offene Positionen, kein Hebel
+- Stop-Loss -8 % (Trailing-Stop 8 % unter dem höchsten Hoch seit Einstieg),
+  Gewinnmitnahme +25 % (an jeder 15-Minuten-Kerze über Hoch/Tief geprüft)
 - 4 Stunden Pause für neue Käufe nach 2 Verlusttrades in Folge
 - 0,25 % Alpaca-Gebühr je Kauf und Verkauf (Taker-Gebühr, auch im Papierkonto)
 """
@@ -33,22 +35,31 @@ from formatting import (
 )
 from strategy import (
     BAR_INTERVAL,
+    BREAKOUT_BARS,
+    BREAKOUT_EXIT_BARS,
     LOSS_STREAK_LIMIT,
     MAX_OPEN_POSITIONS,
     MAX_POSITION_PCT,
     MIN_ORDER_NOTIONAL_USD,
     PAUSE_DURATION,
     QTY_STEP,
+    SIGNAL_BAR_INTERVAL,
+    SIGNAL_LOOKBACK,
     SMA_LONG,
     SMA_SHORT,
     STOP_LOSS_PCT,
     SYMBOLS,
     TAKE_PROFIT_PCT,
     TAKER_FEE_RATE,
+    TRAILING_STOP_PCT,
+    TREND_SMA,
     Bar,
+    aggregate_signal_bars,
     clean_bars,
+    compute_signal_series,
     net_buy_quantity,
     net_sell_proceeds,
+    trailing_stop_price,
 )
 
 
@@ -75,6 +86,7 @@ class OpenPosition:
     entry_time: datetime
     stop_price: Decimal
     take_profit_price: Decimal
+    peak_price: Decimal
     cost_basis: Decimal
     buy_fee: Decimal
 
@@ -100,10 +112,6 @@ def _dec(value: Any) -> Decimal:
     return Decimal(str(value))
 
 
-def _sma(closes: Sequence[float], period: int) -> float:
-    return sum(closes[-period:]) / period
-
-
 def simulate(
     raw_bars: dict[str, Iterable[dict[str, Any]]],
     *,
@@ -115,23 +123,38 @@ def simulate(
 ) -> BacktestResult:
     """Backtest-Logik ohne Netzwerk. Handelsfenster: [window_start, window_end] nach Kerzenschluss.
 
+    ``raw_bars`` enthält 15-Minuten-Kerzen inklusive Aufwärmphase vor ``window_start``
+    (mindestens 200 4-Stunden-Kerzen für den Trendfilter SMA 200).
     ``fee_rate`` ist die Gebühr je Kauf und Verkauf (Standard: Alpaca-Taker-Gebühr 0,25 %).
     """
     if isinstance(fee_rate, float):
         fee_rate = Decimal(str(fee_rate))
     if not (Decimal("0") <= fee_rate < Decimal("1")):
         raise ValueError("fee_rate muss zwischen 0 und 1 liegen")
-    syms = [s for s in symbols if s in raw_bars]
+    syns = [s for s in symbols if s in raw_bars]
     bars_by_sym: dict[str, list[Bar]] = {
-        s: clean_bars(raw_bars.get(s) or [], window_end) for s in syms
+        s: clean_bars(raw_bars.get(s) or [], window_end) for s in syns
     }
     bars_at: dict[str, dict[datetime, tuple[int, Bar]]] = {
-        s: {bar.t: (i, bar) for i, bar in enumerate(bars_by_sym[s])} for s in syms
+        s: {bar.t: (i, bar) for i, bar in enumerate(bars_by_sym[s])} for s in syns
     }
+
+    # 4-Stunden-Kerzen und Signalreihe je Symbol (aus 15-Minuten-Kerzen zusammengefasst)
+    sig_bars: dict[str, list[Bar]] = {
+        s: aggregate_signal_bars(bars_by_sym[s], window_end) for s in syns
+    }
+    sig_series: dict[str, list[Any]] = {
+        s: compute_signal_series(s, sig_bars[s]) for s in syns
+    }
+    sig_close_times: dict[str, list[datetime]] = {
+        s: [b.t + SIGNAL_BAR_INTERVAL for b in sig_bars[s]] for s in syns
+    }
+    sig_ptr: dict[str, int] = {s: -1 for s in syns}
+
     events = sorted(
         {
             bar.t
-            for s in syms
+            for s in syns
             for bar in bars_by_sym[s]
             if window_start <= bar.close_time <= window_end
         }
@@ -193,19 +216,24 @@ def simulate(
     for t in events:
         close_time = t + BAR_INTERVAL
         held_at_start = set(positions)
-        for s in syms:
+        for s in syns:
             hit = bars_at[s].get(t)
             if hit is not None:
                 last_close[s] = _dec(hit[1].close)
+            closes = sig_close_times[s]
+            ptr = sig_ptr[s]
+            while ptr + 1 < len(closes) and closes[ptr + 1] <= close_time:
+                ptr += 1
+            sig_ptr[s] = ptr
 
-        # 1) Ausstiege: Stop-Loss, Gewinnmitnahme, Verkaufssignal
-        for s in syms:
+        # 1) Ausstiege an jeder 15-Minuten-Kerze: Trailing-Stop/Stop-Loss, Gewinnmitnahme, Verkaufssignal
+        for s in syns:
             if s not in positions:
                 continue
             hit = bars_at[s].get(t)
             if hit is None:
                 continue
-            idx, bar = hit
+            _idx, bar = hit
             pos = positions[s]
             o, h, l, c = _dec(bar.open), _dec(bar.high), _dec(bar.low), _dec(bar.close)
             exit_price: Decimal | None = None
@@ -213,38 +241,44 @@ def simulate(
             if l <= pos.stop_price:
                 # Bei einer Lücke unter den Stop wird zum Eröffnungskurs gefüllt (schlechter).
                 exit_price = min(pos.stop_price, o) if o < pos.stop_price else pos.stop_price
-                reason = "Stop-Loss"
+                hard_stop = pos.entry_price * (Decimal("1") - STOP_LOSS_PCT)
+                reason = "Trailing-Stop" if pos.stop_price > hard_stop else "Stop-Loss"
             elif h >= pos.take_profit_price:
                 # Bei einer Lücke über das Ziel wird zum Eröffnungskurs gefüllt (besser).
                 exit_price = max(pos.take_profit_price, o) if o > pos.take_profit_price else pos.take_profit_price
                 reason = "Gewinnmitnahme"
             else:
-                closes = [b.close for b in bars_by_sym[s][: idx + 1]]
-                if len(closes) >= SMA_LONG and _sma(closes, SMA_SHORT) < _sma(closes, SMA_LONG):
+                ptr = sig_ptr[s]
+                signal = sig_series[s][ptr] if ptr >= 0 else None
+                if signal is not None and signal.signal == "SELL":
                     exit_price = c
-                    reason = "Verkaufssignal"
+                    reason = "Verkaufssignal (4h-Tief gebrochen)"
             if exit_price is not None and reason is not None:
                 close_position(s, exit_price, close_time, reason)
+                continue
+            # Trailing-Stop nach Kerzenschluss mit dem Hoch dieser Kerze fortschreiben
+            if h > pos.peak_price:
+                pos.peak_price = h
+            pos.stop_price = trailing_stop_price(pos.entry_price, pos.peak_price)
 
-        # 2) Einstiege: nur bei Kaufsignal, ohne Pause, mit freiem Platz und Cash.
-        # Kein Wiedereinstieg in derselben Kerze, wenn das Symbol zu Kerzenbeginn gehalten
-        # wurde (ein Ausstieg im selben Lauf schließt einen erneuten Kauf aus, wie im Live-Bot).
-        for s in syms:
+        # 2) Einstiege: nur bei Kaufsignal (letzte abgeschlossene 4h-Kerze), ohne Pause,
+        # mit freiem Platz und Cash. Kein Wiedereinstieg in derselben Kerze, wenn das Symbol
+        # zu Kerzenbeginn gehalten wurde (wie im Live-Bot).
+        for s in syns:
             if s in positions or s in held_at_start:
                 continue
             hit = bars_at[s].get(t)
             if hit is None:
                 continue
-            idx, bar = hit
-            closes = [b.close for b in bars_by_sym[s][: idx + 1]]
-            if len(closes) < SMA_LONG:
-                continue
-            if not (_sma(closes, SMA_SHORT) > _sma(closes, SMA_LONG)):
+            ptr = sig_ptr[s]
+            signal = sig_series[s][ptr] if ptr >= 0 else None
+            if signal is None or signal.signal != "BUY":
                 continue
             if pause_until is not None and close_time < pause_until:
                 continue
             if len(positions) >= MAX_OPEN_POSITIONS:
                 continue
+            _idx, bar = hit
             price = _dec(bar.close)
             if price <= 0:
                 continue
@@ -268,8 +302,9 @@ def simulate(
                 qty=qty,
                 entry_price=price,
                 entry_time=close_time,
-                stop_price=price * (Decimal("1") - STOP_LOSS_PCT),
+                stop_price=trailing_stop_price(price),
                 take_profit_price=price * (Decimal("1") + TAKE_PROFIT_PCT),
+                peak_price=price,
                 cost_basis=cost,
                 buy_fee=cost - qty * price,
             )
@@ -294,10 +329,10 @@ def simulate(
         )
 
     window_bars = {
-        s: [b for b in bars_by_sym[s] if window_start <= b.close_time <= window_end] for s in syms
+        s: [b for b in bars_by_sym[s] if window_start <= b.close_time <= window_end] for s in syns
     }
     buy_hold: dict[str, float | None] = {}
-    for s in syms:
+    for s in syns:
         wb = window_bars[s]
         buy_hold[s] = (wb[-1].close / wb[0].close - 1.0) if len(wb) >= 2 and wb[0].close > 0 else None
     valid = [v for v in buy_hold.values() if v is not None]
@@ -314,7 +349,7 @@ def simulate(
         window_end=window_end,
         first_bar=min(first_bars) if first_bars else None,
         last_bar=max(last_bars) if last_bars else None,
-        bars_per_symbol={s: len(window_bars[s]) for s in syms},
+        bars_per_symbol={s: len(window_bars[s]) for s in syns},
         buy_hold=buy_hold,
         equal_weight_buy_hold=(sum(valid) / len(valid)) if valid else None,
         fee_rate=fee_rate,
@@ -350,9 +385,13 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     start = result.start_equity
     end = result.end_equity
     total_return = float((end - start) / start) if start > 0 else 0.0
+    stop_text = f"-{float(STOP_LOSS_PCT * 100):g} %"
+    trail_text = f"{float(TRAILING_STOP_PCT * 100):g} %"
+    tp_text = f"+{float(TAKE_PROFIT_PCT * 100):g} %"
+    pct_text = f"{float(MAX_POSITION_PCT * 100):g} %"
 
     lines.append(sep)
-    lines.append("BACKTEST · SMA 20/50 auf 15-Minuten-Kerzen · Papierkonto-Regeln")
+    lines.append("BACKTEST · 4-Stunden-Ausbruch + Trend-SMA 200 · Papierkonto-Regeln")
     lines.append(sep)
     data_range = (
         f"{fmt_dt(result.first_bar)} – {fmt_dt(result.last_bar)}"
@@ -363,12 +402,13 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
     bars_text = " · ".join(
         f"{sym} {fmt_number(count, 0)} Kerzen" for sym, count in result.bars_per_symbol.items()
     )
-    lines.append(f"Daten        : {bars_text}")
+    lines.append(f"Daten        : {bars_text} (15-Minuten-Kerzen)")
     lines.append(f"Startkapital : {fmt_usd(start)}")
     fee_text = fmt_pct(float(result.fee_rate), sign=False)
     lines.append(
-        "Regeln       : 5 % pro Position · max. 3 Positionen · kein Hebel · "
-        f"Stop-Loss -4 % · Gewinnmitnahme +6 % · {fee_text} Gebühr je Kauf/Verkauf · 4 h Pause nach 2 Verlusten"
+        f"Regeln       : {pct_text} pro Position · max. {MAX_OPEN_POSITIONS} Positionen · kein Hebel · "
+        f"Stop-Loss {stop_text} (Trailing {trail_text}) · Gewinnmitnahme {tp_text} · {fee_text} Gebühr je Kauf/Verkauf"
+        f" · {int(PAUSE_DURATION.total_seconds() // 3600)} h Pause nach {LOSS_STREAK_LIMIT} Verlusten"
     )
     lines.append("")
 
@@ -455,13 +495,27 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
         )
     lines.append("")
     lines.append("Annahmen:")
-    lines.append("- Signale und Ausstiege per Signal werden zum Schlusskurs der 15-Minuten-Kerze ausgeführt.")
-    lines.append("- Stop-Loss und Gewinnmitnahme werden über Hoch/Tief der Kerze geprüft; trifft beides zu,")
-    lines.append("  hat der Stop-Loss Vorrang (pessimistisch). Lücken werden zum Eröffnungskurs gefüllt.")
+    lines.append(
+        f"- Signale auf abgeschlossenen 4-Stunden-Kerzen (aus 15-Minuten-Kerzen): Einstieg bei Ausbruch über das Hoch"
+    )
+    lines.append(
+        f"  der letzten {BREAKOUT_BARS} Kerzen mit SMA {SMA_SHORT} > SMA {SMA_LONG} und Schluss über SMA {TREND_SMA};"
+    )
+    lines.append(
+        f"  Ausstiegssignal bei Schluss unter dem Tief der letzten {BREAKOUT_EXIT_BARS} Kerzen. Ein- und Ausstieg per Signal"
+    )
+    lines.append("  werden zum Schlusskurs der 15-Minuten-Kerze ausgeführt.")
+    lines.append(
+        f"- Stop-Loss ({stop_text}) und Trailing-Stop ({trail_text} unter dem höchsten Hoch seit Einstieg) sowie"
+    )
+    lines.append(
+        f"  Gewinnmitnahme ({tp_text}) werden an jeder 15-Minuten-Kerze über Hoch/Tief geprüft; trifft der Stop zuerst zu,"
+    )
+    lines.append("  gilt der Stop (pessimistisch). Lücken werden zum Eröffnungskurs gefüllt.")
     lines.append(f"- Gebühr: {fee_text} je Kauf und Verkauf (Alpaca-Taker-Gebühr, auch im Papierkonto). Beim Kauf")
     lines.append("  wird sie von der erhaltenen Coin-Menge abgezogen, beim Verkauf vom USD-Erlös. Kein Slippage.")
     lines.append("- Offene Positionen werden am Ende zum letzten Schlusskurs geschlossen (mit Verkaufsgebühr).")
-    lines.append("- Während einer Pause sind nur neue Käufe gesperrt; Stop-Loss, Gewinnmitnahme und")
+    lines.append("- Während einer Pause sind nur neue Käufe gesperrt; Stop-Loss, Trailing-Stop, Gewinnmitnahme und")
     lines.append("  Verkaufssignale laufen weiter. Die Verlustserie kommt aus den abgeschlossenen Trades (netto nach Gebühren, wie im Live-Bot).")
     lines.append("- Nach einem Ausstieg ist ein Wiedereinstieg im selben Symbol erst zur nächsten Kerze möglich")
     lines.append("  (wie im Live-Bot, der ein Symbol nach einem Verkauf im selben Lauf nicht erneut kauft).")
@@ -471,7 +525,7 @@ def format_report(result: BacktestResult, days: int = 30) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Backtest der Papierkonto-Strategie (SMA 20/50, 15-Minuten-Kerzen, Alpaca-Kursdaten)."
+        description="Backtest der Papierkonto-Strategie (4-Stunden-Ausbruch + Trend-SMA 200, 15-Minuten-Kerzen, Alpaca-Kursdaten)."
     )
     parser.add_argument("--days", type=int, default=30, help="Anzahl Tage (Standard: 30)")
     parser.add_argument("--equity", type=float, default=100000.0, help="Startkapital in USD (Standard: 100000)")
@@ -484,11 +538,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     window_end = now
     window_start = now - timedelta(days=args.days)
-    fetch_start = window_start - timedelta(days=2)  # Aufwärmphase für SMA 50
+    warmup_days = int(SIGNAL_LOOKBACK.total_seconds() // 86400)
+    fetch_start = window_start - SIGNAL_LOOKBACK  # Aufwärmphase für 200 4h-Kerzen + Puffer
 
     print(
         f"Lade 15-Minuten-Kerzen für {', '.join(SYMBOLS)} von Alpaca "
-        f"({args.days + 2} Tage inkl. Aufwärmphase) …",
+        f"({args.days + warmup_days} Tage inkl. Aufwärmphase) …",
         flush=True,
     )
     try:
