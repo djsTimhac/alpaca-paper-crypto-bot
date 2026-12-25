@@ -26,6 +26,8 @@ from alpaca_client import (
 from formatting import fmt_dt, fmt_pct, fmt_price, fmt_qty, fmt_usd, render_table
 from strategy import (
     BAR_MINUTES,
+    BREAKOUT_BARS,
+    BREAKOUT_EXIT_BARS,
     BUY,
     HISTORY_LOOKBACK,
     HOLD,
@@ -35,14 +37,20 @@ from strategy import (
     MIN_ORDER_NOTIONAL_USD,
     PAUSE_DURATION,
     SELL,
+    SIGNAL_BAR_INTERVAL,
+    SIGNAL_BAR_MINUTES,
+    SIGNAL_LOOKBACK,
     SMA_LONG,
     SMA_SHORT,
     STOP_LOSS_PCT,
     SYMBOLS,
     TAKE_PROFIT_PCT,
+    TRAILING_STOP_PCT,
+    TREND_SMA,
     PauseState,
     RoundTrip,
     SignalResult,
+    aggregate_signal_bars,
     clean_bars,
     compute_pause_state,
     compute_signal,
@@ -54,9 +62,12 @@ from strategy import (
     match_round_trips,
     net_trade_pnl,
     normalize_symbol,
+    open_entry_times,
     parse_utc,
+    peak_price_since,
     position_target_notional,
     quantity_for_notional,
+    trailing_stop_price,
     update_pause_with_trade,
 )
 
@@ -193,27 +204,37 @@ def _run(
 
     trades: list[RoundTrip] = match_round_trips(closed_orders, SYMBOLS)
     pause: PauseState = compute_pause_state(trades, now)
+    entry_times = open_entry_times(closed_orders, SYMBOLS)
 
-    # 3) Kursdaten und Signale
-    raw_bars = client.get_bars(list(SYMBOLS), now - timedelta(days=3), now)
+    # 3) Kursdaten und Signale (4-Stunden-Kerzen aus 15-Minuten-Kerzen)
+    raw_bars = client.get_bars(list(SYMBOLS), now - SIGNAL_LOOKBACK, now)
     raw_by_key = {normalize_symbol(k): v for k, v in raw_bars.items()}
     bars_by_symbol = {
         sym: clean_bars(raw_by_key.get(normalize_symbol(sym), []), now) for sym in SYMBOLS
     }
+    signal_bars_by_symbol = {
+        sym: aggregate_signal_bars(bars_by_symbol[sym], now) for sym in SYMBOLS
+    }
     signals: dict[str, SignalResult | None] = {
-        sym: compute_signal(sym, bars_by_symbol[sym]) for sym in SYMBOLS
+        sym: compute_signal(sym, signal_bars_by_symbol[sym]) for sym in SYMBOLS
     }
 
-    log("Signale (15-Minuten-Kerzen, nur abgeschlossene Kerzen):")
+    log("Signale (4-Stunden-Kerzen, nur abgeschlossene Kerzen):")
     signal_rows = []
     for sym in SYMBOLS:
         sig = signals[sym]
         if sig is None:
             signal_rows.append(
-                [sym, "–", "–", "–", f"zu wenig Daten ({len(bars_by_symbol[sym])}/{SMA_LONG} Kerzen) – kein Trade"]
+                [
+                    sym,
+                    "–",
+                    "–",
+                    "–",
+                    f"zu wenig Daten ({len(signal_bars_by_symbol[sym])}/{TREND_SMA} Kerzen) – kein Trade",
+                ]
             )
         else:
-            detail = f"{_signal_word(sig)} · Kerze {fmt_dt(sig.last_bar, with_date=False)}"
+            detail = f"{_signal_word(sig)} · Kerze bis {fmt_dt(sig.last_bar + SIGNAL_BAR_INTERVAL, with_date=False)}"
             signal_rows.append(
                 [sym, fmt_price(sig.price), fmt_price(sig.sma_short), fmt_price(sig.sma_long), detail]
             )
@@ -226,7 +247,7 @@ def _run(
             pause_detail = "ausgelöst durch 2 Verlusttrades in Folge"
         log(
             f"Pause: AKTIV bis {fmt_dt(pause.pause_until)} ({pause_detail})"
-            " – keine neuen Käufe. Stop-Loss, Gewinnmitnahme und Verkaufssignale bleiben aktiv."
+            " – keine neuen Käufe. Stop-Loss, Trailing-Stop, Gewinnmitnahme und Verkaufssignale bleiben aktiv."
         )
     else:
         note = ""
@@ -275,7 +296,7 @@ def _run(
 
     target_notional = position_target_notional(equity)
     log(
-        f"Risiko: Ziel max. {fmt_usd(target_notional)} pro Position (5 % des Kontostands)"
+        f"Risiko: Ziel max. {fmt_usd(target_notional)} pro Position ({int(MAX_POSITION_PCT * 100)} % des Kontostands)"
         f" · max. {MAX_OPEN_POSITIONS} offene Positionen · kein Hebel."
     )
 
@@ -287,7 +308,7 @@ def _run(
     decision_logged = False
     log("Entscheidungen:")
 
-    # 5a) Ausstiege zuerst: Stop-Loss, Gewinnmitnahme, Verkaufssignal
+    # 5a) Ausstiege zuerst: Stop-Loss/Trailing-Stop, Gewinnmitnahme, Verkaufssignal
     for sym in SYMBOLS:
         key = normalize_symbol(sym)
         pos = positions_by_key.get(key)
@@ -302,7 +323,9 @@ def _run(
         current = _dec(pos.get("current_price"))
         if current <= 0 and sig is not None:
             current = Decimal(str(sig.price))
-        reason, change = evaluate_exit(entry, current, sig.signal if sig is not None else None)
+        entry_time = entry_times.get(key)
+        peak = peak_price_since(bars_by_symbol[sym], entry_time)
+        reason, change = evaluate_exit(entry, current, sig.signal if sig is not None else None, peak_price=peak)
         if reason is None:
             log(f"  {sym}: HALTEN (P&L {fmt_pct(change)}, Signal {_signal_word(sig)}).")
             continue
@@ -374,7 +397,7 @@ def _run(
                 " liegt unter der Mindestordersumme von 10 $ – übersprungen."
             )
             continue
-        price = Decimal(str(sig.price))
+        price = Decimal(str(bars_by_symbol[sym][-1].close)) if bars_by_symbol[sym] else Decimal(str(sig.price))
         qty = quantity_for_notional(budget, price)
         estimated = qty * price
         if qty <= 0 or estimated < MIN_ORDER_NOTIONAL_USD:
@@ -391,10 +414,10 @@ def _run(
         filled_qty = _dec(order.get("filled_qty"))
         filled_price = _dec(order.get("filled_avg_price"))
         is_filled = order_status == "filled" and filled_qty > 0
-        actions.append(_action_record(now, sym, "buy", qty, "Kaufsignal (SMA 20 > SMA 50)", estimated, order))
+        actions.append(_action_record(now, sym, "buy", qty, "Kaufsignal (4h-Ausbruch)", estimated, order))
         share_text = fmt_pct(estimated / equity, sign=False) if equity > 0 else "–"
         log(
-            f"  {sym}: KAUF (SMA 20 > SMA 50) · {fmt_qty(qty)} Stück ≈ {fmt_usd(estimated)}"
+            f"  {sym}: KAUF (4h-Ausbruch) · {fmt_qty(qty)} Stück ≈ {fmt_usd(estimated)}"
             f" ({share_text} des Kontos) · Market/GTC → {order_status}"
             + (f" zu {fmt_usd(filled_price)}" if filled_price > 0 else "")
         )
@@ -410,6 +433,7 @@ def _run(
     final_open_orders = open_orders
     final_trades = trades
     final_pause = pause
+    final_entry_times = entry_times
     if actions:
         try:
             final_account = client.get_account()
@@ -420,12 +444,24 @@ def _run(
             final_open_orders = [o for o in client.get_open_orders() if is_open_order(o)]
             closed_final = client.get_closed_orders(after=now - HISTORY_LOOKBACK)
             final_trades = match_round_trips(closed_final, SYMBOLS)
+            final_entry_times = open_entry_times(closed_final, SYMBOLS)
             final_pause = compute_pause_state(final_trades, now)
         except AlpacaError as exc:
             log(f"Hinweis: Status konnte nach den Orders nicht neu geladen werden ({exc}). Nutze Stand vom Laufbeginn.")
             final_account, final_positions, final_open_orders, final_trades, final_pause = (
                 account, positions_by_key, open_orders, trades, pause
             )
+
+    stop_prices: dict[str, Decimal] = {}
+    for key, pos in final_positions.items():
+        if key not in strategy_keys:
+            continue
+        entry = _dec(pos.get("avg_entry_price"))
+        if entry <= 0:
+            continue
+        sym = display_symbol(pos.get("symbol"))
+        peak = peak_price_since(bars_by_symbol.get(sym, []), final_entry_times.get(key))
+        stop_prices[key] = trailing_stop_price(entry, peak)
 
     final_equity = _dec(final_account.get("equity"))
     final_cash = _dec(final_account.get("cash"))
@@ -451,9 +487,10 @@ def _run(
         trades=final_trades,
         pause=final_pause,
         signals=signals,
-        bars_by_symbol=bars_by_symbol,
+        signal_bars_by_symbol=signal_bars_by_symbol,
         actions=actions,
         errors=errors,
+        stop_prices=stop_prices,
     )
     if status_path is not None:
         try:
@@ -482,9 +519,10 @@ def _build_status_doc(
     trades: list[RoundTrip],
     pause: PauseState,
     signals: dict[str, SignalResult | None],
-    bars_by_symbol: dict[str, list[Any]],
+    signal_bars_by_symbol: dict[str, list[Any]],
     actions: list[dict[str, Any]],
     errors: list[str],
+    stop_prices: dict[str, Decimal] | None = None,
 ) -> dict[str, Any]:
     strategy_keys = {normalize_symbol(s) for s in SYMBOLS}
 
@@ -498,10 +536,14 @@ def _build_status_doc(
                     "price": None,
                     "sma20": None,
                     "sma50": None,
+                    "sma200": None,
+                    "breakout_high": None,
+                    "breakout_low": None,
                     "spread_pct": None,
                     "signal": "NO_DATA",
-                    "bars_used": len(bars_by_symbol[sym]),
+                    "bars_used": len(signal_bars_by_symbol[sym]),
                     "last_bar": None,
+                    "last_bar_close": None,
                 }
             )
         else:
@@ -512,10 +554,14 @@ def _build_status_doc(
                     "price": round(sig.price, 6),
                     "sma20": round(sig.sma_short, 6),
                     "sma50": round(sig.sma_long, 6),
+                    "sma200": round(sig.sma_trend, 6),
+                    "breakout_high": round(sig.breakout_high, 6),
+                    "breakout_low": round(sig.breakout_low, 6),
                     "spread_pct": round(spread * 100.0, 4) if spread is not None else None,
                     "signal": sig.signal,
                     "bars_used": sig.bars_used,
                     "last_bar": iso_z(sig.last_bar),
+                    "last_bar_close": iso_z(sig.last_bar + SIGNAL_BAR_INTERVAL),
                 }
             )
 
@@ -549,7 +595,12 @@ def _build_status_doc(
         stop_price = None
         target_price = None
         if managed and entry > 0:
-            stop_price = _flt((entry * (Decimal("1") - STOP_LOSS_PCT)).quantize(Decimal("0.0001")), 4)
+            stop_value = None
+            if stop_prices is not None:
+                stop_value = stop_prices.get(key)
+            if stop_value is None or stop_value <= 0:
+                stop_value = entry * (Decimal("1") - STOP_LOSS_PCT)
+            stop_price = _flt(stop_value.quantize(Decimal("0.0001")), 4)
             target_price = _flt((entry * (Decimal("1") + TAKE_PROFIT_PCT)).quantize(Decimal("0.0001")), 4)
         positions_out.append(
             {
@@ -640,10 +691,15 @@ def _build_status_doc(
             "symbols": list(SYMBOLS),
             "sma_short": SMA_SHORT,
             "sma_long": SMA_LONG,
+            "trend_sma": TREND_SMA,
+            "breakout_bars": BREAKOUT_BARS,
+            "breakout_exit_bars": BREAKOUT_EXIT_BARS,
+            "signal_bar_minutes": SIGNAL_BAR_MINUTES,
             "bar_minutes": BAR_MINUTES,
             "max_position_pct": float(MAX_POSITION_PCT * 100),
             "max_positions": MAX_OPEN_POSITIONS,
             "stop_loss_pct": float(STOP_LOSS_PCT * 100),
+            "trailing_stop_pct": float(TRAILING_STOP_PCT * 100),
             "take_profit_pct": float(TAKE_PROFIT_PCT * 100),
             "loss_streak_limit": LOSS_STREAK_LIMIT,
             "pause_hours": int(PAUSE_DURATION.total_seconds() // 3600),
