@@ -357,41 +357,6 @@ class FakeAlpaca:
 # ---------------------------------------------------------------------------
 # Hilfsfunktionen für Kerzen
 # ---------------------------------------------------------------------------
-def trend_bars(end_price: float, direction: str = "up", n: int = 60, step_pct: float = 0.002, end_time: datetime = NOW) -> list[dict]:
-    """60 Kerzen mit klarem Auf- oder Abwärtstrend; letzter Schlusskurs = end_price."""
-    closes = []
-    for i in range(n):
-        factor = 1.0 - step_pct * (n - 1 - i) if direction == "up" else 1.0 + step_pct * (n - 1 - i)
-        closes.append(round(end_price * factor, 6))
-    bars = []
-    prev = closes[0]
-    for i, close in enumerate(closes):
-        close_time = end_time - timedelta(minutes=15 * (n - 1 - i))
-        start = close_time - timedelta(minutes=15)
-        open_ = prev if i > 0 else close
-        bars.append(
-            {
-                "t": iso_z(start),
-                "o": open_,
-                "h": max(open_, close) + 0.5,
-                "l": min(open_, close) - 0.5,
-                "c": close,
-                "v": 1.0,
-            }
-        )
-        prev = close
-    return bars
-
-
-def flat_bars(price: float, n: int = 60, end_time: datetime = NOW) -> list[dict]:
-    bars = []
-    for i in range(n):
-        close_time = end_time - timedelta(minutes=15 * (n - 1 - i))
-        start = close_time - timedelta(minutes=15)
-        bars.append({"t": iso_z(start), "o": price, "h": price, "l": price, "c": price, "v": 1.0})
-    return bars
-
-
 def forming_bar(start: datetime, price: float = 1.0) -> dict:
     return {"t": iso_z(start), "o": price, "h": price, "l": price, "c": price, "v": 1.0}
 

@@ -142,12 +142,17 @@ class StrategyUnitTests(unittest.TestCase):
         start = NOW - timedelta(hours=2)
         raw = raw_series([100.0] * 8, start, highs={4: 110.0})
         bars = clean_bars(raw, NOW)
-        # Kerzen 18:00 … 19:45 UTC; ab 19:00 (Index 4) liegt das Hoch bei 110
+        # Kerzen 18:00 … 19:45 UTC; die Kerze 19:00–19:15 (Index 4) hat das Hoch 110
         since = NOW - timedelta(hours=1)
         self.assertEqual(peak_price_since(bars, since), 110.0)
         self.assertEqual(peak_price_since(bars, start), 110.0)
         self.assertIsNone(peak_price_since(bars, NOW))
         self.assertIsNone(peak_price_since(bars, None))
+        # Kauf mitten in der Kerze 19:00–19:15: die Kerze zählt mit, sobald sie nach dem Kauf schließt
+        mid_bar_fill = datetime(2026, 12, 24, 19, 0, 5, tzinfo=timezone.utc)
+        self.assertEqual(peak_price_since(bars, mid_bar_fill), 110.0)
+        # Kauf genau am Schluss der Kerze 19:00–19:15 (19:15:00): diese Kerze zählt nicht mehr
+        self.assertEqual(peak_price_since(bars, datetime(2026, 12, 24, 19, 15, 0, tzinfo=timezone.utc)), 100.5)
 
     def test_open_entry_times_fifo(self):
         t0 = NOW - timedelta(hours=6)
@@ -385,8 +390,8 @@ class BacktestTests(unittest.TestCase):
             return NOW - FOUR_HOURS * (len(closes) - 1 - idx)
 
         # Erster und zweiter Trade sind Stop-Loss-Verluste mit exakt -8 % (keine Lücke unter dem Stop)
-        self.assertEqual(first.reason, "Stop-Loss")
-        self.assertEqual(second.reason, "Stop-Loss")
+        self.assertEqual(first.reason, "Stop-Loss (-8 %)")
+        self.assertEqual(second.reason, "Stop-Loss (-8 %)")
         self.assertEqual(first.entry_price, Decimal("93.6"))
         self.assertEqual(first.exit_price, Decimal("93.6") * Decimal("0.92"))
         self.assertEqual(second.entry_price, Decimal("93.8"))
@@ -499,7 +504,7 @@ class BacktestTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(result.trades), 1)
         first = result.trades[0]
-        self.assertEqual(first.reason, "Stop-Loss")
+        self.assertEqual(first.reason, "Stop-Loss (-8 %)")
         self.assertEqual(first.entry_price, Decimal("101.0"))
         self.assertEqual(first.exit_price, Decimal("90.0"))   # Lücke: Eröffnungskurs, schlechter als Stop (92,92)
         self.assertLess(first.pnl_pct, Decimal("-0.08"))
@@ -528,14 +533,14 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(len(result.trades), 3, [(t.symbol, t.reason, t.entry_price, t.exit_price) for t in result.trades])
 
         tp = trades["BTC/USD"]
-        self.assertEqual(tp.reason, "Gewinnmitnahme")
+        self.assertEqual(tp.reason, "Gewinnmitnahme (+25 %)")
         self.assertEqual(tp.entry_price, Decimal("100.0"))
         self.assertEqual(tp.exit_price, Decimal("125.0"))
         self.assertEqual(tp.exit_time, NOW + timedelta(minutes=15))
         self.assertGreater(tp.realized_pl, 0)
 
         trail = trades["ETH/USD"]
-        self.assertEqual(trail.reason, "Trailing-Stop")
+        self.assertEqual(trail.reason, "Trailing-Stop (8 % unter Hoch)")
         self.assertEqual(trail.entry_price, Decimal("100.0"))
         self.assertEqual(trail.exit_price, Decimal("105.8"))   # 8 % unter dem Hoch 115,0
         self.assertEqual(trail.exit_time, NOW + timedelta(minutes=30))
