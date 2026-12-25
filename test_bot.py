@@ -29,10 +29,26 @@ from test_support import (
     NOW,
     SECRET_KEY,
     FakeAlpaca,
-    flat_bars,
+    bars_from_4h,
+    closes_buy,
+    closes_sell,
     forming_bar,
-    trend_bars,
 )
+
+
+def buy_bars(price: float, end_time: datetime = NOW) -> list[dict]:
+    """15-Minuten-Kerzen, deren letzte abgeschlossene 4-Stunden-Kerze ein Kaufsignal (Ausbruch) gibt."""
+    return bars_from_4h(closes_buy(price), end_time=end_time)
+
+
+def sell_bars(price: float, end_time: datetime = NOW) -> list[dict]:
+    """15-Minuten-Kerzen, deren letzte abgeschlossene 4-Stunden-Kerze ein Verkaufssignal gibt."""
+    return bars_from_4h(closes_sell(price), end_time=end_time)
+
+
+def hold_bars(price: float, end_time: datetime = NOW) -> list[dict]:
+    """15-Minuten-Kerzen ohne Signal (flache 4-Stunden-Kerzen)."""
+    return bars_from_4h([price] * 220, end_time=end_time)
 
 
 # ---------------------------------------------------------------------------
@@ -71,32 +87,34 @@ class EndToEndTests(unittest.TestCase):
     # -- Tests ---------------------------------------------------------------
     def test_buy_signal_places_order_and_writes_status(self):
         fake = self.fake
-        fake.bars["BTC/USD"] = trend_bars(50000.0, "up", end_time=NOW) + [forming_bar(NOW, 1.0)]
-        fake.bars["ETH/USD"] = trend_bars(2500.0, "down", end_time=NOW)
-        fake.bars["SOL/USD"] = flat_bars(100.0, end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0) + [forming_bar(NOW, 1.0)]
+        fake.bars["ETH/USD"] = sell_bars(2500.0)
+        fake.bars["SOL/USD"] = hold_bars(100.0)
 
         code, lines, doc, raw_text = self.run_bot()
         log_text = "\n".join(lines)
         self.assertEqual(code, 0, log_text)
         self.assertEqual(fake.post_count(), 1)
         self.assertEqual(set(fake.positions.keys()), {"BTCUSD"})
-        self.assertEqual(fake.positions["BTCUSD"]["qty"], Decimal("0.1"))
-        self.assertEqual(fake.cash, Decimal("95000.0"))
+        self.assertEqual(fake.positions["BTCUSD"]["qty"], Decimal("0.2"))   # 10 % von 100.000 = 10.000 / 50.000
+        self.assertEqual(fake.cash, Decimal("90000.0"))
 
         order = fake.closed_orders[0]
         self.assertEqual(order["symbol"], "BTC/USD")
         self.assertEqual(order["side"], "buy")
         self.assertEqual(order["type"], "market")
         self.assertEqual(order["time_in_force"], "gtc")
-        self.assertEqual(order["qty"], "0.1")
+        self.assertEqual(order["qty"], "0.2")
         self.assertEqual(order["status"], "filled")
 
         # Log: nachvollziehbar, maskiert, ohne Secrets und ohne Kontonummer
-        self.assertIn("KAUF (SMA 20 > SMA 50)", log_text)
+        self.assertIn("Signale (4-Stunden-Kerzen, nur abgeschlossene Kerzen)", log_text)
+        self.assertIn("KAUF (4h-Ausbruch)", log_text)
         self.assertIn("ALPACA_API_KEY=****", log_text)
         self.assertIn("KAUFEN", log_text)
         self.assertIn("VERKAUFEN", log_text)
         self.assertIn("Pause: nicht aktiv", log_text)
+        self.assertIn("(10 % des Kontostands)", log_text)
         for forbidden in (API_KEY, SECRET_KEY, "PA-FAKE-0001", "fake-account-id-secret"):
             self.assertNotIn(forbidden, log_text)
             self.assertNotIn(forbidden, raw_text)
@@ -107,7 +125,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(doc["paper_only"])
         self.assertEqual(doc["endpoint"], "paper-api.alpaca.markets")
         self.assertEqual(doc["account"]["equity"], 100000.0)
-        self.assertEqual(doc["account"]["cash"], 95000.0)
+        self.assertEqual(doc["account"]["cash"], 90000.0)
         self.assertEqual(doc["account"]["positions_count"], 1)
         self.assertFalse(doc["pause"]["active"])
         self.assertTrue(doc["last_run"]["ok"])
@@ -115,49 +133,66 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(doc["orders_this_run"][0]["side"], "buy")
         self.assertEqual(doc["orders_this_run"][0]["status"], "filled")
         self.assertEqual(doc["orders_this_run"][0]["symbol"], "BTC/USD")
+        self.assertEqual(doc["orders_this_run"][0]["reason"], "Kaufsignal (4h-Ausbruch)")
 
         signals = {s["symbol"]: s for s in doc["signals"]}
         self.assertEqual(signals["BTC/USD"]["signal"], BUY)
         self.assertEqual(signals["BTC/USD"]["price"], 50000.0)   # laufende Kerze (1.0) ignoriert
-        self.assertEqual(signals["BTC/USD"]["bars_used"], 60)
+        self.assertEqual(signals["BTC/USD"]["bars_used"], 220)
+        self.assertEqual(signals["BTC/USD"]["last_bar_close"], iso_z(NOW))
+        self.assertGreater(signals["BTC/USD"]["price"], signals["BTC/USD"]["breakout_high"])
+        self.assertGreater(signals["BTC/USD"]["sma20"], signals["BTC/USD"]["sma50"])
+        self.assertLess(signals["BTC/USD"]["price"], signals["BTC/USD"]["sma200"] * 1.20)
+        self.assertGreater(signals["BTC/USD"]["price"], signals["BTC/USD"]["sma200"])
         self.assertEqual(signals["ETH/USD"]["signal"], SELL)
         self.assertEqual(signals["SOL/USD"]["signal"], HOLD)
 
+        rules = doc["rules"]
+        self.assertEqual(rules["max_position_pct"], 10.0)
+        self.assertEqual(rules["stop_loss_pct"], 8.0)
+        self.assertEqual(rules["trailing_stop_pct"], 8.0)
+        self.assertEqual(rules["take_profit_pct"], 25.0)
+        self.assertEqual(rules["signal_bar_minutes"], 240)
+        self.assertEqual(rules["bar_minutes"], 15)
+        self.assertEqual(rules["trend_sma"], 200)
+        self.assertEqual(rules["breakout_bars"], 20)
+        self.assertEqual(rules["breakout_exit_bars"], 20)
+
         positions = {p["symbol"]: p for p in doc["positions"]}
         self.assertEqual(positions["BTC/USD"]["managed"], True)
-        self.assertEqual(positions["BTC/USD"]["qty"], 0.1)
-        self.assertEqual(positions["BTC/USD"]["stop_loss_price"], 48000.0)
-        self.assertEqual(positions["BTC/USD"]["take_profit_price"], 53000.0)
+        self.assertEqual(positions["BTC/USD"]["qty"], 0.2)
+        self.assertEqual(positions["BTC/USD"]["stop_loss_price"], 46000.0)    # Einstieg 50.000 - 8 %
+        self.assertEqual(positions["BTC/USD"]["take_profit_price"], 62500.0)  # Einstieg 50.000 + 25 %
         self.assertEqual(doc["recent_trades"], [])
         self.assertEqual(len(doc["open_orders"]), 0)
 
     def test_stop_loss_take_profit_and_sell_signal(self):
         fake = self.fake
         fake.set_price("BTC/USD", 50500.0)
-        fake.set_price("ETH/USD", 2400.0)
-        fake.set_price("SOL/USD", 106.0)
+        fake.set_price("ETH/USD", 2300.0)
+        fake.set_price("SOL/USD", 125.0)
         fake.set_position("BTC/USD", "0.1", "50000")   # +1 % -> Verkaufssignal
-        fake.set_position("ETH/USD", "2", "2500")      # exakt -4 % -> Stop-Loss
-        fake.set_position("SOL/USD", "50", "100")      # exakt +6 % -> Gewinnmitnahme
+        fake.set_position("ETH/USD", "2", "2500")      # exakt -8 % -> Stop-Loss
+        fake.set_position("SOL/USD", "50", "100")      # exakt +25 % -> Gewinnmitnahme
         # Zugehörige Käufe in der Order-Historie, damit die Round-Trips rekonstruierbar sind
         fake.seed_filled_order("BTC/USD", "buy", "0.1", "50000", NOW - timedelta(hours=3))
         fake.seed_filled_order("ETH/USD", "buy", "2", "2500", NOW - timedelta(hours=3))
         fake.seed_filled_order("SOL/USD", "buy", "50", "100", NOW - timedelta(hours=3))
-        fake.bars["BTC/USD"] = trend_bars(50500.0, "down", end_time=NOW)  # SELL-Signal
-        fake.bars["ETH/USD"] = trend_bars(2400.0, "down", end_time=NOW)
-        fake.bars["SOL/USD"] = trend_bars(106.0, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = sell_bars(50500.0)                           # SELL-Signal, Hoch seit Einstieg ~51.010
+        fake.bars["ETH/USD"] = bars_from_4h([2500.0] * 219 + [2300.0])      # kein Hoch über dem Einstieg
+        fake.bars["SOL/USD"] = bars_from_4h([100.0] * 219 + [125.0])        # Hoch 125 -> Trailing-Stop 115
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
         self.assertEqual(code, 0, log_text)
         self.assertEqual(fake.post_count(), 3)
         self.assertEqual(fake.positions, {})
-        self.assertEqual(fake.cash, Decimal("115150.0"))
+        self.assertEqual(fake.cash, Decimal("115900.0"))   # 100.000 + 5.050 + 4.600 + 6.250
 
         reasons = {a["symbol"]: a["reason"] for a in doc["orders_this_run"]}
-        self.assertIn("Verkaufssignal", reasons["BTC/USD"])
-        self.assertIn("Stop-Loss", reasons["ETH/USD"])
-        self.assertIn("Gewinnmitnahme", reasons["SOL/USD"])
+        self.assertEqual(reasons["BTC/USD"], "Verkaufssignal (4h-Tief gebrochen)")
+        self.assertEqual(reasons["ETH/USD"], "Stop-Loss (-8 %)")
+        self.assertEqual(reasons["SOL/USD"], "Gewinnmitnahme (+25 %)")
         self.assertTrue(all(a["side"] == "sell" and a["status"] == "filled" for a in doc["orders_this_run"]))
         self.assertEqual(len(doc["positions"]), 0)
         self.assertEqual(doc["account"]["positions_count"], 0)
@@ -166,31 +201,35 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(len(doc["recent_trades"]), 3)
         trades = {t["symbol"]: t for t in doc["recent_trades"]}
         # Netto nach 0,25 % Gebühr je Kauf und Verkauf (FIFO aus der Order-Historie):
-        # ETH: 1,995 Coins * 2.400 $ * 0,9975 - 5.000 $ = -223,97 $ (-4,48 %)
-        # SOL: 49,875 Coins * 106 $ * 0,9975 - 5.000 $ = +273,53 $ (+5,47 %)
-        self.assertAlmostEqual(trades["ETH/USD"]["pnl_pct"], -0.044794, places=6)
-        self.assertAlmostEqual(trades["SOL/USD"]["pnl_pct"], 0.054706625, places=6)
-        self.assertAlmostEqual(trades["ETH/USD"]["realized_pl"], -223.97, places=2)
-        self.assertAlmostEqual(trades["SOL/USD"]["realized_pl"], 273.53, places=2)
-        self.assertIn("VERKAUF (Stop-Loss (-4 %))", log_text)
-        self.assertIn("VERKAUF (Gewinnmitnahme (+6 %))", log_text)
-        self.assertIn("VERKAUF (Verkaufssignal (SMA 20 < SMA 50))", log_text)
+        # BTC: 0,1 * 50.500 * 0,9975 * 0,9975 - 5.000 = +24,78 $ (+0,50 %)
+        # ETH: 2 * 2.300 * 0,9975 * 0,9975 - 5.000 = -422,97 $ (-8,46 %)
+        # SOL: 50 * 125 * 0,9975 * 0,9975 - 5.000 = +1.218,79 $ (+24,38 %)
+        self.assertAlmostEqual(trades["BTC/USD"]["realized_pl"], 24.78, places=2)
+        self.assertAlmostEqual(trades["BTC/USD"]["pnl_pct"], 0.004956, places=6)
+        self.assertAlmostEqual(trades["ETH/USD"]["realized_pl"], -422.97, places=2)
+        self.assertAlmostEqual(trades["ETH/USD"]["pnl_pct"], -0.084594, places=6)
+        self.assertAlmostEqual(trades["SOL/USD"]["realized_pl"], 1218.79, places=2)
+        self.assertAlmostEqual(trades["SOL/USD"]["pnl_pct"], 0.243758, places=6)
+        self.assertIn("VERKAUF (Stop-Loss (-8 %))", log_text)
+        self.assertIn("VERKAUF (Gewinnmitnahme (+25 %))", log_text)
+        self.assertIn("VERKAUF (Verkaufssignal (4h-Tief gebrochen))", log_text)
 
     def test_max_three_positions_and_non_strategy_position(self):
         fake = self.fake
         fake.set_position("BTC/USD", "0.05", "50000")   # +0 %, Wert 2.500
         fake.set_position("LINK/USD", "10", "10")       # fremdes Symbol, +0 %, Wert 100
         fake.prices["LINK/USD"] = 10.0
-        fake.cash = Decimal("97400")                       # Equity = 100.000 -> 5 % = 5.000
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.cash = Decimal("97400")                       # Equity = 100.000 -> 10 % = 10.000
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
         self.assertEqual(code, 0, log_text)
         self.assertEqual(fake.post_count(), 1)
         self.assertEqual(fake.closed_orders[0]["symbol"], "ETH/USD")
-        self.assertEqual(fake.closed_orders[0]["qty"], "2")   # 5000 / 2500
+        self.assertEqual(fake.closed_orders[0]["qty"], "4")   # 10.000 / 2.500
         self.assertEqual(set(fake.positions.keys()), {"BTCUSD", "LINKUSD", "ETHUSD"})
         self.assertIn("maximal 3 offene Positionen erreicht", log_text)
         self.assertIn("nicht Teil der Strategie", log_text)
@@ -211,8 +250,9 @@ class EndToEndTests(unittest.TestCase):
         fake.seed_filled_order("SOL/USD", "buy", "10", "100", NOW - timedelta(hours=2))
         fake.set_position("SOL/USD", "10", "100")
         fake.set_price("SOL/USD", 90.0)
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 90.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(90.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -223,7 +263,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("Pause: AKTIV bis", log_text)
         self.assertIn("Kaufsignal, aber Pause aktiv bis", log_text)
         self.assertNotIn("BTC/USD: KAUF", log_text)
-        self.assertIn("SOL/USD: VERKAUF (Stop-Loss (-4 %))", log_text)
+        self.assertIn("SOL/USD: VERKAUF (Stop-Loss (-8 %))", log_text)
         self.assertEqual(len(doc["orders_this_run"]), 1)
         self.assertEqual(doc["orders_this_run"][0]["symbol"], "SOL/USD")
         self.assertTrue(doc["pause"]["active"])
@@ -233,8 +273,9 @@ class EndToEndTests(unittest.TestCase):
         # Vier Stunden und eine Minute später ist die Pause vorbei -> alle drei Kaufsignale werden gekauft
         now2 = NOW + timedelta(hours=4, minutes=1)
         fake.now = now2
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 90.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=now2)
+        fake.bars["BTC/USD"] = buy_bars(50000.0, now2)
+        fake.bars["ETH/USD"] = buy_bars(2500.0, now2)
+        fake.bars["SOL/USD"] = buy_bars(90.0, now2)
         before_posts = fake.post_count()
         code2, lines2, doc2, _ = self.run_bot(now=now2)
         log_text2 = "\n".join(lines2)
@@ -246,15 +287,16 @@ class EndToEndTests(unittest.TestCase):
 
     def test_open_orders_protect_symbols_from_duplicate_orders(self):
         fake = self.fake
-        fake.set_position("BTC/USD", "0.1", "50000")   # wäre Stop-Loss bei 40000 ...
+        fake.set_position("BTC/USD", "0.1", "50000")   # wäre Stop-Loss bei 40000 ... (Stop 46.000)
         fake.set_price("BTC/USD", 40000.0)
         fake.set_position("LINK/USD", "10", "10")
         fake.prices["LINK/USD"] = 10.0
         fake.cash = Decimal("50000")
         fake.add_open_order("BTC/USD", "sell", "0.1", limit_price="55000")   # ... aber offene Order vorhanden
         fake.add_open_order("ETH/USD", "buy", "1", limit_price="2000")        # offene Kauforder
-        for sym, price in (("BTC/USD", 40000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(40000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -273,9 +315,9 @@ class EndToEndTests(unittest.TestCase):
         fake = self.fake
         fake.cash = Decimal("40")
         fake.set_position("BTC/USD", "1.9992", "50000")   # Wert 99.960 + Cash 40 = Equity 100.000
-        fake.bars["BTC/USD"] = trend_bars(50000.0, "up", end_time=NOW)   # gehalten -> kein Kauf
-        fake.bars["ETH/USD"] = trend_bars(2500.0, "up", end_time=NOW)    # Kauf, aber nur mit 40 $ Cash
-        fake.bars["SOL/USD"] = flat_bars(100.0, end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0)          # gehalten -> kein Kauf
+        fake.bars["ETH/USD"] = buy_bars(2500.0)           # Kauf, aber nur mit 40 $ Cash (Ziel wäre 10.000)
+        fake.bars["SOL/USD"] = hold_bars(100.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -292,8 +334,9 @@ class EndToEndTests(unittest.TestCase):
         fake2 = self.new_fake()
         fake2.cash = Decimal("5")
         fake2.account_overrides = {"equity": "100000", "cash": "5", "buying_power": "5"}
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake2.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake2.bars["BTC/USD"] = buy_bars(50000.0)
+        fake2.bars["ETH/USD"] = buy_bars(2500.0)
+        fake2.bars["SOL/USD"] = buy_bars(100.0)
         code2, lines2, doc2, _ = self.run_bot(fake=fake2)
         self.assertEqual(code2, 0)
         self.assertEqual(fake2.post_count(), 0)
@@ -303,8 +346,9 @@ class EndToEndTests(unittest.TestCase):
     def test_rejected_order_is_reported_and_other_symbols_continue(self):
         fake = self.fake
         fake.reject_next_order = True
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -321,8 +365,9 @@ class EndToEndTests(unittest.TestCase):
     def test_blocked_account_places_no_orders(self):
         fake = self.fake
         fake.account_overrides = {"trading_blocked": True}
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
         self.assertEqual(code, 1)
@@ -356,8 +401,9 @@ class EndToEndTests(unittest.TestCase):
     def test_bars_failure_aborts_without_orders(self):
         fake = self.fake
         fake.fail_bars = True
-        for sym, price in (("BTC/USD", 50000.0), ("ETH/USD", 2500.0), ("SOL/USD", 100.0)):
-            fake.bars[sym] = trend_bars(price, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
         code, lines, _, _ = self.run_bot()
         self.assertEqual(code, 1)
         self.assertEqual(fake.post_count(), 0)
@@ -365,16 +411,16 @@ class EndToEndTests(unittest.TestCase):
 
     def test_incomplete_history_yields_no_data_signal(self):
         fake = self.fake
-        fake.bars["BTC/USD"] = trend_bars(50000.0, "up", n=20, end_time=NOW)
-        fake.bars["ETH/USD"] = trend_bars(2500.0, "up", end_time=NOW)
-        fake.bars["SOL/USD"] = trend_bars(100.0, "up", end_time=NOW)
+        fake.bars["BTC/USD"] = bars_from_4h(closes_buy(50000.0, n=20))   # nur 20 4h-Kerzen -> NO_DATA
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = buy_bars(100.0)
         code, lines, doc, _ = self.run_bot()
         self.assertEqual(code, 0)
         signals = {s["symbol"]: s for s in doc["signals"]}
         self.assertEqual(signals["BTC/USD"]["signal"], "NO_DATA")
         self.assertIsNone(signals["BTC/USD"]["price"])
         self.assertEqual(signals["BTC/USD"]["bars_used"], 20)
-        self.assertIn("zu wenig Daten", "\n".join(lines))
+        self.assertIn("zu wenig Daten (20/200 Kerzen)", "\n".join(lines))
         # ETH und SOL werden gekauft, BTC nicht
         self.assertEqual({a["symbol"] for a in doc["orders_this_run"]}, {"ETH/USD", "SOL/USD"})
 
@@ -385,9 +431,9 @@ class EndToEndTests(unittest.TestCase):
         fake.seed_filled_order("BTC/USD", "buy", "0.1", "50000", NOW - timedelta(hours=1))
         fake.set_position("BTC/USD", "0.1", "50000")
         fake.set_price("BTC/USD", 50500.0)
-        fake.bars["BTC/USD"] = trend_bars(50500.0, "down", end_time=NOW)   # Verkaufssignal
-        fake.bars["ETH/USD"] = trend_bars(2500.0, "up", end_time=NOW)
-        fake.bars["SOL/USD"] = trend_bars(100.0, "down", end_time=NOW)
+        fake.bars["BTC/USD"] = sell_bars(50500.0)    # Verkaufssignal
+        fake.bars["ETH/USD"] = buy_bars(2500.0)
+        fake.bars["SOL/USD"] = sell_bars(100.0)
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -410,9 +456,9 @@ class EndToEndTests(unittest.TestCase):
         fake.seed_filled_order("ETH/USD", "buy", "2", "2500", NOW - timedelta(hours=2))
         fake.set_position("ETH/USD", "1.995", "2500")
         fake.set_price("ETH/USD", 2505.0)
-        fake.bars["BTC/USD"] = trend_bars(50000.0, "up", end_time=NOW)
-        fake.bars["ETH/USD"] = trend_bars(2505.0, "down", end_time=NOW)   # Verkaufssignal
-        fake.bars["SOL/USD"] = trend_bars(100.0, "up", end_time=NOW)      # Kaufsignal, aber Pause
+        fake.bars["BTC/USD"] = buy_bars(50000.0)
+        fake.bars["ETH/USD"] = sell_bars(2505.0)    # Verkaufssignal
+        fake.bars["SOL/USD"] = buy_bars(100.0)      # Kaufsignal, aber Pause
 
         code, lines, doc, _ = self.run_bot()
         log_text = "\n".join(lines)
@@ -420,7 +466,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(fake.post_count(), 1)                 # nur der ETH-Verkauf, kein neuer Kauf
         self.assertEqual(fake.closed_orders[-1]["symbol"], "ETH/USD")
         self.assertEqual(fake.closed_orders[-1]["side"], "sell")
-        self.assertIn("ETH/USD: VERKAUF (Verkaufssignal (SMA 20 < SMA 50))", log_text)
+        self.assertIn("ETH/USD: VERKAUF (Verkaufssignal (4h-Tief gebrochen))", log_text)
         self.assertIn("→ Verlustserie 2/2: Pause bis", log_text)
         self.assertIn("SOL/USD: Kaufsignal, aber Pause aktiv bis", log_text)
         self.assertIn("BTC/USD: Kaufsignal, aber Pause aktiv bis", log_text)
@@ -454,9 +500,9 @@ class CliTests(unittest.TestCase):
         try:
             real_now = datetime.now(timezone.utc).replace(microsecond=0)
             fake.now = real_now
-            fake.bars["BTC/USD"] = trend_bars(50000.0, "up", end_time=real_now)
-            fake.bars["ETH/USD"] = trend_bars(2500.0, "down", end_time=real_now)
-            fake.bars["SOL/USD"] = flat_bars(100.0, end_time=real_now)
+            fake.bars["BTC/USD"] = buy_bars(50000.0, real_now)
+            fake.bars["ETH/USD"] = sell_bars(2500.0, real_now)
+            fake.bars["SOL/USD"] = hold_bars(100.0, real_now)
             with tempfile.TemporaryDirectory() as tmp:
                 status_path = os.path.join(tmp, "status.json")
                 env = {
