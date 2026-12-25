@@ -317,10 +317,14 @@ def evaluate_exit(
 
 
 def peak_price_since(bars: Iterable[Bar], since: datetime | None) -> float | None:
-    """Höchster Hochkurs der 15-Minuten-Kerzen ab ``since`` (für den Trailing-Stop)."""
+    """Höchster Hochkurs der 15-Minuten-Kerzen, die nach ``since`` schließen (für den Trailing-Stop).
+
+    ``since`` ist der Kaufzeitpunkt (Füllzeit der Kauforder). Eine Kerze zählt, sobald sie nach
+    dem Kauf schließt; die Kerze, in der gekauft wurde, zählt also mit, die Kerze davor nicht.
+    """
     if since is None:
         return None
-    highs = [b.high for b in bars if b.t >= since]
+    highs = [b.high for b in bars if b.close_time > since]
     return max(highs) if highs else None
 
 

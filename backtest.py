@@ -57,6 +57,7 @@ from strategy import (
     aggregate_signal_bars,
     clean_bars,
     compute_signal_series,
+    evaluate_exit,
     net_buy_quantity,
     net_sell_proceeds,
     trailing_stop_price,
@@ -238,21 +239,21 @@ def simulate(
             o, h, l, c = _dec(bar.open), _dec(bar.high), _dec(bar.low), _dec(bar.close)
             exit_price: Decimal | None = None
             reason: str | None = None
+            # Gründe und Priorität kommen aus derselben Funktion wie im Live-Bot (strategy.evaluate_exit).
             if l <= pos.stop_price:
                 # Bei einer Lücke unter den Stop wird zum Eröffnungskurs gefüllt (schlechter).
                 exit_price = min(pos.stop_price, o) if o < pos.stop_price else pos.stop_price
-                hard_stop = pos.entry_price * (Decimal("1") - STOP_LOSS_PCT)
-                reason = "Trailing-Stop" if pos.stop_price > hard_stop else "Stop-Loss"
+                reason, _ = evaluate_exit(pos.entry_price, pos.stop_price, None, peak_price=pos.peak_price)
             elif h >= pos.take_profit_price:
                 # Bei einer Lücke über das Ziel wird zum Eröffnungskurs gefüllt (besser).
                 exit_price = max(pos.take_profit_price, o) if o > pos.take_profit_price else pos.take_profit_price
-                reason = "Gewinnmitnahme"
+                reason, _ = evaluate_exit(pos.entry_price, pos.take_profit_price, None, peak_price=pos.peak_price)
             else:
                 ptr = sig_ptr[s]
                 signal = sig_series[s][ptr] if ptr >= 0 else None
                 if signal is not None and signal.signal == "SELL":
                     exit_price = c
-                    reason = "Verkaufssignal (4h-Tief gebrochen)"
+                    reason, _ = evaluate_exit(pos.entry_price, c, signal.signal, peak_price=pos.peak_price)
             if exit_price is not None and reason is not None:
                 close_position(s, exit_price, close_time, reason)
                 continue
