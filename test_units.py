@@ -306,13 +306,14 @@ class BacktestTests(unittest.TestCase):
             self.assertFalse(second_crash_time < trade.entry_time < pause_until)
         self.assertEqual(third.reason, "Backtest-Ende")
 
-        # Positionsgröße nie über 5 % des Startkontos, Mindestgröße eingehalten
+        # Positionsgröße nie über 5 % des Startkontos (inkl. Kaufgebühr), Mindestgröße eingehalten
         for trade in trades:
-            notional = trade.qty * trade.entry_price
-            self.assertLessEqual(notional, Decimal("5000.00"))
-            self.assertGreaterEqual(notional, Decimal("10"))
-        self.assertLessEqual(first.qty * first.entry_price, Decimal("5000.00"))
-        self.assertGreater(first.qty * first.entry_price, Decimal("4999.99"))
+            self.assertLessEqual(trade.cost_basis, Decimal("5000.00"))
+            self.assertGreaterEqual(trade.cost_basis, Decimal("10"))
+            self.assertLessEqual(trade.qty * trade.entry_price, trade.cost_basis)
+            self.assertGreater(trade.fees, 0)
+        self.assertLessEqual(first.cost_basis, Decimal("5000.00"))
+        self.assertGreater(first.cost_basis, Decimal("4999.99"))
 
         # Endkapital = Startkapital + Summe der realisierten Ergebnisse
         self.assertEqual(result.end_equity, result.start_equity + sum(t.realized_pl for t in trades))
@@ -322,7 +323,7 @@ class BacktestTests(unittest.TestCase):
         self.assertIsNotNone(result.last_bar)
 
         report = backtest.format_report(result, days=30)
-        for needle in ("Gesamtergebnis", "Je Markt", "Abgeschlossene Trades", "BTC/USD", "Stop-Loss", "Pausen (4 h)"):
+        for needle in ("Gesamtergebnis", "Je Markt", "Abgeschlossene Trades", "BTC/USD", "Stop-Loss", "Pausen (4 h)", "Gezahlte Gebühren (0,25 % je Kauf/Verkauf)"):
             self.assertIn(needle, report)
 
     def test_three_symbols_get_capped_size_and_equal_weight_benchmark(self):
@@ -339,9 +340,10 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(len({t.entry_time for t in result.trades}), 1)   # alle drei am selben Signal-Bar
         for trade in result.trades:
             self.assertEqual(trade.reason, "Backtest-Ende")
-            notional = trade.qty * trade.entry_price
-            self.assertLessEqual(notional, Decimal("5000.00"))
-            self.assertGreater(notional, Decimal("4990.00"))
+            self.assertLessEqual(trade.cost_basis, Decimal("5000.00"))
+            self.assertGreater(trade.cost_basis, Decimal("4990.00"))
+            # 0,25 % Kaufgebühr: netto kommen weniger Coins an als für das Budget gekauft wurden
+            self.assertLess(trade.qty * trade.entry_price, trade.cost_basis)
         # Cash nach drei Käufen: 100.000 - 3 * ~5.000
         self.assertGreater(result.end_equity, Decimal("98500"))
         self.assertEqual(len(result.buy_hold), 3)
@@ -385,6 +387,52 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(first.entry_price, Decimal("101.0"))
         self.assertEqual(first.exit_price, Decimal("90.0"))   # Lücke: Eröffnungskurs, schlechter als Stop (96,96)
         self.assertLess(first.pnl_pct, Decimal("-0.04"))
+
+    def test_fee_is_charged_on_buy_and_sell(self):
+        start = datetime(2026, 11, 24, 0, 0, tzinfo=timezone.utc)
+        # 60 Kerzen flach bei 99,9, danach 10 Kerzen bei 100,0: Kaufsignal bei 100,0,
+        # kein Ausstiegssignal, also ein Trade, der zum Backtest-Ende bei 100,0 geschlossen wird.
+        closes = [99.9] * 60 + [100.0] * 10
+        raw = {"BTC/USD": raw_series(closes, start)}
+        window_end = start + timedelta(minutes=15 * len(closes))
+
+        without_fee = backtest.simulate(
+            raw, window_start=start, window_end=window_end, start_equity=Decimal("100000"), fee_rate=Decimal("0")
+        )
+        with_fee = backtest.simulate(raw, window_start=start, window_end=window_end, start_equity=Decimal("100000"))
+
+        self.assertEqual(len(without_fee.trades), 1)
+        self.assertEqual(len(with_fee.trades), 1)
+        free_trade, trade = without_fee.trades[0], with_fee.trades[0]
+        self.assertEqual(free_trade.fees, Decimal("0"))
+        self.assertEqual(free_trade.cost_basis, Decimal("5000.00"))
+        self.assertEqual(free_trade.qty, Decimal("50"))
+        self.assertEqual(free_trade.realized_pl, Decimal("0"))
+        self.assertEqual(without_fee.end_equity, Decimal("100000"))
+
+        self.assertEqual(trade.reason, "Backtest-Ende")
+        self.assertEqual(trade.entry_price, Decimal("100.0"))
+        self.assertEqual(trade.exit_price, Decimal("100.0"))
+        # Budget 5.000,00 $ -> 50 Coins gekauft; 0,25 % (12,50 $) wird von der Coin-Menge abgezogen
+        self.assertEqual(trade.cost_basis, Decimal("5000.00"))
+        self.assertEqual(trade.qty, Decimal("49.875"))
+        # Verkauf: 49,875 Coins * 100,00 $ = 4.987,50 $, davon 0,25 % (12,46875 $) Gebühr
+        self.assertEqual(trade.fees, Decimal("24.96875"))
+        self.assertEqual(trade.realized_pl, Decimal("-24.96875"))
+        self.assertEqual(trade.pnl_pct, Decimal("-24.96875") / Decimal("5000.00"))
+        self.assertEqual(with_fee.end_equity, Decimal("99975.03125"))
+        self.assertEqual(with_fee.end_equity, with_fee.start_equity + trade.realized_pl)
+        self.assertEqual(with_fee.pause_count, 0)
+
+        report = backtest.format_report(with_fee, days=30)
+        self.assertIn("Gezahlte Gebühren (0,25 % je Kauf/Verkauf)", report)
+        self.assertIn("0,25 % Gebühr je Kauf/Verkauf", report)
+        self.assertIn("24,97 $", report)
+        self.assertIn("0,25 % je Kauf und Verkauf", report)
+        self.assertNotIn("Keine Gebühren", report)
+
+        with self.assertRaises(ValueError):
+            backtest.simulate(raw, window_start=start, window_end=window_end, fee_rate=Decimal("1"))
 
 
 if __name__ == "__main__":
