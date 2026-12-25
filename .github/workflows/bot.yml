@@ -2,7 +2,9 @@ name: Paper-Trading-Bot
 
 on:
   schedule:
-    # Alle 15 Minuten (UTC). GitHub kann Läufe bei hoher Last etwas verzögern.
+    # Nur Notreserve: GitHub startet geplante Läufe auf öffentlichen Repos oft
+    # erst Stunden später. Den 15-Minuten-Takt startet normalerweise ticker.yml
+    # über workflow_dispatch.
     - cron: "*/15 * * * *"
   workflow_dispatch:
 

@@ -1,0 +1,36 @@
+name: Bot-Taktgeber (alle 15 Minuten)
+
+on:
+  schedule:
+    # Nur Notreserve: GitHub startet geplante Läufe auf öffentlichen Repos oft
+    # erst Stunden später. Normalerweise läuft der Taktgeber durch und übergibt
+    # nach etwa 5,5 Stunden selbst an einen neuen Lauf.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: bot-ticker
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    name: Taktgeber (startet den Bot jede Viertelstunde)
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Python einrichten
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Taktgeber ausführen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python ticker.py
