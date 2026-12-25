@@ -223,7 +223,9 @@
       {
         label: "Offene Positionen",
         value: `${account.positions_count ?? positions.length} / ${rules.max_positions ?? 3}`,
-        note: external ? "externe Positionen zählen mit" : "je Einstieg höchstens 5 % des Kontos",
+        note: external
+          ? "externe Positionen zählen mit"
+          : `je Einstieg höchstens ${fmtNum(rules.max_position_pct ?? 10, 0)} % des Kontos`,
       },
       {
         label: "Verlustserie",
@@ -261,7 +263,7 @@
           "div",
           { class: "banner banner-warn", role: "status" },
           h("strong", { text: "Handel pausiert." }),
-          ` Keine neuen Käufe bis ${fmtDateTime(pause.until)} – ausgelöst durch ${rules.loss_streak_limit ?? 2} Verlusttrades in Folge. Stop-Loss, Gewinnmitnahme und Verkaufssignale laufen weiter.`
+          ` Keine neuen Käufe bis ${fmtDateTime(pause.until)} – ausgelöst durch ${rules.loss_streak_limit ?? 2} Verlusttrades in Folge. Stop-Loss, Trailing-Stop, Gewinnmitnahme und Verkaufssignale laufen weiter.`
         )
       );
     }
@@ -290,9 +292,9 @@
       const spread = signal.spread_pct == null ? null : Number(signal.spread_pct);
       const spreadText =
         spread == null ? "–" : `${spread > 0 ? "+" : ""}${fmtNum(spread, 2)} %`;
-      const meta = signal.last_bar
-        ? `Kerze ${fmtTime(signal.last_bar)} UTC`
-        : `${signal.bars_used ?? 0} Kerzen – zu wenig`;
+      const meta = signal.last_bar_close || signal.last_bar
+        ? `4h-Kerze bis ${fmtTime(signal.last_bar_close || signal.last_bar)} UTC`
+        : `${signal.bars_used ?? 0} 4h-Kerzen – zu wenig`;
       body.append(
         h(
           "tr",
@@ -310,7 +312,8 @@
           h("td", { class: "num", text: fmtUsdPrice(signal.price) }),
           h("td", { class: "num", text: fmtUsdPrice(signal.sma20) }),
           h("td", { class: "num", text: fmtUsdPrice(signal.sma50) }),
-          h("td", { class: `num ${signClass(spread)}`, text: spreadText })
+          h("td", { class: "num", text: fmtUsdPrice(signal.sma200) }),
+          h("td", { class: `num ${signClass(spread)}`, text: spreadText, title: "Abstand SMA 20 zu SMA 50" })
         )
       );
     }
@@ -346,12 +349,12 @@
           h("td", {
             class: "num",
             text: external || pos.stop_loss_price == null ? "–" : fmtUsdPrice(pos.stop_loss_price),
-            title: "Stop-Loss: 4 % unter dem Einstieg",
+            title: `Stop-Loss: ${fmtNum(rules.stop_loss_pct ?? 8, 0)} % unter dem Einstieg, danach Trailing-Stop ${fmtNum(rules.trailing_stop_pct ?? 8, 0)} % unter dem höchsten Hoch seit Einstieg`,
           }),
           h("td", {
             class: "num",
             text: external || pos.take_profit_price == null ? "–" : fmtUsdPrice(pos.take_profit_price),
-            title: "Gewinnmitnahme: 6 % über dem Einstieg",
+            title: `Gewinnmitnahme: ${fmtNum(rules.take_profit_pct ?? 25, 0)} % über dem Einstieg`,
           }),
           h(
             "td",

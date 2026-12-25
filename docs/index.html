@@ -55,8 +55,8 @@
 
         <section class="section" aria-labelledby="signals-title">
           <div class="section-head">
-            <h2 class="section-title" id="signals-title">Signale <small>SMA 20 gegen SMA 50 · 15-Minuten-Kerzen</small></h2>
-            <p class="section-side">Nur abgeschlossene Kerzen</p>
+            <h2 class="section-title" id="signals-title">Signale <small>4-Stunden-Ausbruch · SMA 20/50 · Trend-SMA 200</small></h2>
+            <p class="section-side">Nur abgeschlossene 4-Stunden-Kerzen</p>
           </div>
           <div class="table-wrap">
             <table class="ledger">
@@ -67,19 +67,20 @@
                   <th scope="col" class="num">Kurs</th>
                   <th scope="col" class="num">SMA 20</th>
                   <th scope="col" class="num">SMA 50</th>
-                  <th scope="col" class="num">Abstand</th>
+                  <th scope="col" class="num">SMA 200</th>
+                  <th scope="col" class="num" title="Abstand SMA 20 zu SMA 50">Abstand</th>
                 </tr>
               </thead>
               <tbody id="signals-body"></tbody>
             </table>
           </div>
-          <p class="fine">Kauf, wenn SMA 20 über SMA 50 liegt. Verkauf, wenn SMA 20 darunter liegt. Ob daraus eine Order wird, entscheiden Position, freie Plätze, Pause und offene Orders.</p>
+          <p class="fine">Kauf bei Ausbruch: Schlusskurs über dem Hoch der letzten 20 4-Stunden-Kerzen, SMA 20 über SMA 50 und Schlusskurs über SMA 200. Verkaufssignal: Schlusskurs unter dem Tief der letzten 20 4-Stunden-Kerzen. Ob daraus eine Order wird, entscheiden Position, freie Plätze, Pause und offene Orders.</p>
         </section>
 
         <section class="section" aria-labelledby="positions-title">
           <div class="section-head">
             <h2 class="section-title" id="positions-title">Positionen <small id="positions-count">–</small></h2>
-            <p class="section-side">Stop-Loss −4 % · Gewinnmitnahme +6 %</p>
+            <p class="section-side">Stop-Loss −8 % · Trailing-Stop 8 % · Gewinnmitnahme +25 %</p>
           </div>
           <div class="table-wrap" id="positions-wrap" hidden>
             <table class="ledger">
@@ -90,7 +91,7 @@
                   <th scope="col" class="num">Einstieg</th>
                   <th scope="col" class="num">Aktuell</th>
                   <th scope="col" class="num">Wert</th>
-                  <th scope="col" class="num">Stop-Loss</th>
+                  <th scope="col" class="num">Stop / Trailing</th>
                   <th scope="col" class="num">Gewinnziel</th>
                   <th scope="col" class="num">Unrealisiert</th>
                 </tr>
@@ -98,7 +99,7 @@
               <tbody id="positions-body"></tbody>
             </table>
           </div>
-          <p class="empty" id="positions-empty" hidden>Keine offenen Positionen. Der Bot kauft, sobald SMA 20 über SMA 50 liegt, ein Platz frei ist und keine Pause aktiv ist.</p>
+          <p class="empty" id="positions-empty" hidden>Keine offenen Positionen. Der Bot kauft, sobald ein 4-Stunden-Ausbruch mit intaktem Trend vorliegt, ein Platz frei ist und keine Pause aktiv ist.</p>
           <p class="fine">Positionen mit dem Vermerk „extern“ gehören nicht zur Strategie. Der Bot verwaltet sie nicht, sie zählen aber zum Limit von drei offenen Positionen.</p>
         </section>
 
@@ -175,7 +176,7 @@
         </section>
 
         <footer class="footer">
-          <p><strong>Regeln:</strong> 5 % des Kontos pro Position · max. 3 offene Positionen · kein Hebel · Stop-Loss −4 % · Gewinnmitnahme +6 % · 4 Stunden Pause für neue Käufe nach 2 Verlusttrades in Folge.</p>
+          <p><strong>Regeln:</strong> 10 % des Kontos pro Position · max. 3 offene Positionen · kein Hebel · Signale auf 4-Stunden-Kerzen: Ausbruch über 20 Kerzen, SMA 20/50, Trend-SMA 200 · Stop-Loss −8 % (danach Trailing-Stop 8 % unter Hoch) · Gewinnmitnahme +25 % · 4 Stunden Pause für neue Käufe nach 2 Verlusttrades in Folge.</p>
           <p>Der Bot liest Positionen, offene Orders und die Order-Historie bei jedem Lauf direkt aus dem Alpaca-Papierkonto. Er nutzt keine Datenbank und speichert keinen Zustand im Repository. Diese Seite zeigt ausschließlich Spielgeld-Daten. Keine Anlageberatung.</p>
           <p><a href="https://github.com/djsTimhac/alpaca-paper-crypto-bot" rel="noopener">Quellcode auf GitHub</a> · <a href="https://github.com/djsTimhac/alpaca-paper-crypto-bot/actions" rel="noopener">Actions-Läufe</a></p>
         </footer>
