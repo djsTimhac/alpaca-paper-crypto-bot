@@ -1,7 +1,7 @@
 # Alpaca Papierkonto-Bot · BTC/USD, ETH/USD, SOL/USD
 
 Ein einfacher, nachvollziehbarer Krypto-Trading-Bot für ein **Alpaca-Papierkonto**.
-Er läuft kostenlos über **GitHub Actions** (öffentliches Repository), alle 15 Minuten per Zeitplan und auf Knopfdruck.
+Er läuft kostenlos über **GitHub Actions** (öffentliches Repository), alle 15 Minuten und auf Knopfdruck.
 Es gibt keinen eigenen Server, keine Datenbank und keinen gespeicherten Zustand im Repository.
 
 > **Nur Spielgeld.** Der Bot handelt ausschließlich auf `paper-api.alpaca.markets`. Live-Orders sind im Code gesperrt. Keine Anlageberatung.
@@ -37,7 +37,7 @@ Es gibt keinen eigenen Server, keine Datenbank und keinen gespeicherten Zustand 
 - **Woher kommt die Verlustserie?** Aus den gefüllten Orders der letzten 30 Tage (Käufe und Verkäufe werden je Symbol FIFO zu Round-Trips verrechnet), nicht aus einer lokalen Datei. Auch manuelle Trades des Kontos in BTC/USD, ETH/USD und SOL/USD zählen mit. Verkäufe ohne passenden Kauf im 30-Tage-Fenster werden ignoriert. Gebühren werden nicht verrechnet (Papierkonto).
 - **Offene Orders:** Hat ein Symbol bereits eine offene Order (z. B. ein manueller Limit-Verkauf), lässt der Bot dieses Symbol in diesem Lauf unangetastet, um keine Doppelorders zu erzeugen. Offene Kauforders auf Symbole ohne Position belegen einen der drei Plätze.
 - **Fremde Positionen:** Positionen außerhalb der drei Märkte (z. B. LINK/USD) werden nicht verwaltet, zählen aber zum Limit von drei offenen Positionen. Die Statusseite kennzeichnet sie als „extern“.
-- **Stop-Loss-Takt:** Der Bot prüft die Regeln bei jedem Lauf, also alle 15 Minuten (GitHub kann Läufe bei hoher Last verzögern). Der Stop-Loss ist kein intraday beim Broker hinterlegter Stop; zwischen zwei Läufen kann der Kurs über die 4 % hinausfallen. Im Backtest werden Stop und Ziel dagegen innerhalb jeder Kerze über Hoch/Tief geprüft.
+- **Stop-Loss-Takt:** Der Bot prüft die Regeln bei jedem Lauf, also alle 15 Minuten. Der Taktgeber startet ihn jede Viertelstunde; GitHub kann den Start um Sekunden bis wenige Minuten verzögern. Der Stop-Loss ist kein intraday beim Broker hinterlegter Stop; zwischen zwei Läufen kann der Kurs über die 4 % hinausfallen. Im Backtest werden Stop und Ziel dagegen innerhalb jeder Kerze über Hoch/Tief geprüft.
 - **Konto nicht bereit:** Ist das Konto gesperrt (`trading_blocked`, `account_blocked`, `trade_suspended_by_user`), nicht `ACTIVE` oder ist `crypto_status` nicht `ACTIVE`, setzt der Bot keine Orders und beendet den Lauf mit Fehler.
 
 ## Sicherheit: nur Papierkonto
@@ -66,11 +66,15 @@ Im Repository: **Settings → Secrets and variables → Actions → New reposito
 
 Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, Commits oder Chats schreiben.
 
-### 3. Workflow starten
+### 3. Taktgeber starten
 
-- **Actions → Paper-Trading-Bot → Run workflow → Run workflow** startet einen Lauf sofort.
-- Der Zeitplan (`cron: "*/15 * * * *"`, UTC) läuft danach automatisch auf dem Branch `main`. Der erste geplante Lauf kommt zur nächsten Viertelstunde.
-- Der Workflow ist bereits aktiviert. Ohne die beiden Secrets schlägt der Bot-Lauf mit einer klaren Meldung fehl, setzt keine Orders und markiert den Lauf rot.
+Den 15-Minuten-Takt liefert der Workflow **Bot-Taktgeber (alle 15 Minuten)** (`ticker.yml`). Er startet den Bot jede Viertelstunde (UTC) und übergibt nach etwa 5,5 Stunden an einen neuen Taktgeber-Lauf. Einmal starten genügt:
+
+- **Actions → Bot-Taktgeber (alle 15 Minuten) → Run workflow** (Branch `main`).
+- **Actions → Paper-Trading-Bot → Run workflow** startet einen einzelnen Bot-Lauf sofort, z. B. zum Testen.
+- **Warum nicht der normale Zeitplan?** GitHub startet `schedule`-Läufe auf öffentlichen Repositories oft erst Stunden später oder lässt sie aus (hier beobachtet: 2 Läufe in 12 Stunden bei `*/15`). Der Taktgeber löst den Bot stattdessen per `workflow_dispatch` über die GitHub-API aus. Dafür nutzt er das eingebaute `GITHUB_TOKEN` mit der Berechtigung `actions: write`; ein zusätzliches Secret ist nicht nötig. Solche Läufe starten in Sekunden.
+- Der normale Zeitplan in beiden Workflows bleibt als Notreserve. Fällt der Taktgeber aus (z. B. GitHub bricht den Job ab), startet ihn der stündliche Notreserve-Zeitplan verspätet neu, oder du startest ihn von Hand. Bis dahin springt der Notreserve-Zeitplan des Bots ein.
+- Ohne die beiden Secrets schlägt der Bot-Lauf mit einer klaren Meldung fehl, setzt keine Orders und markiert den Lauf rot.
 
 ### 4. Statusseite (GitHub Pages)
 
@@ -89,8 +93,11 @@ Wichtig: Die Namen müssen exakt so geschrieben sein. Werte niemals in Dateien, 
 | `formatting.py` | Zahlenformat (deutsch) und Tabellen für Logs und Backtest |
 | `test_bot.py` | End-to-End- und CLI-Tests; `python test_bot.py` startet die gesamte Testsuite |
 | `test_units.py` | Unit-Tests für Strategie, Papierendpunkt-Sperre, Client-Schutz und Backtest |
+| `test_ticker.py` | Unit-Tests für den Taktgeber (Viertelstunden-Takt, Wiederholversuche, Übergabe) |
 | `test_support.py` | Lokaler Fake-Alpaca-Server und Testhilfen (kein echtes Konto nötig) |
-| `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Zeitplan alle 15 Minuten, manueller Start, Statusseite veröffentlichen (auch bei Bot-Fehlern), Lauf bei Fehlern rot |
+| `ticker.py` | Taktgeber: startet den Bot jede Viertelstunde per GitHub-API (Tests in `test_ticker.py`) |
+| `.github/workflows/bot.yml` | GitHub-Actions-Workflow: Bot-Lauf, Notreserve-Zeitplan, manueller Start, Statusseite veröffentlichen (auch bei Bot-Fehlern), Lauf bei Fehlern rot |
+| `.github/workflows/ticker.yml` | GitHub-Actions-Workflow: Taktgeber-Job (startet den Bot jede Viertelstunde, übergibt nach 5,5 Stunden), stündliche Notreserve |
 | `docs/` | Statusseite (`index.html`, `style.css`, `app.js`, `favicon.svg`); `status.json` wird pro Lauf erzeugt |
 | `requirements.txt` | Python-Abhängigkeit (`requests`) |
 
@@ -118,7 +125,7 @@ python bot.py
 
 - `backtest.py` braucht keine Schlüssel: Die Alpaca-Krypto-Kursdaten sind ohne Anmeldung abrufbar. Falls Alpaca einmal Schlüssel verlangt, werden `ALPACA_API_KEY` und `ALPACA_SECRET_KEY` aus der Umgebung mitgesendet.
 - Ein lokaler `bot.py`-Lauf schreibt `docs/status.json` (in `.gitignore`, wird nicht eingecheckt).
-- `test_bot.py` nutzt einen lokalen HTTP-Server, der Konto, Positionen, Orders und Bars nachbildet. Der Produktivcode spricht dabei weiterhin nur `https://paper-api.alpaca.markets` an; ein Test-Adapter leitet die Requests auf `127.0.0.1` um. Die Tests prüfen unter anderem: Kaufsignal, Stop-Loss, Gewinnmitnahme, Verkaufssignal, max. 3 Positionen, 5-%-Cap, Cash-Grenze ohne Hebel, Pause nach 2 Verlusten inkl. Ablauf, offene Orders, abgelehnte Orders, fehlende/falsche Secrets, Papierendpunkt-Sperre und den Backtest. `python test_bot.py` startet alle Testmodule (`test_bot.py`, `test_units.py`), `python test_units.py` nur die Unit-Tests.
+- `test_bot.py` nutzt einen lokalen HTTP-Server, der Konto, Positionen, Orders und Bars nachbildet. Der Produktivcode spricht dabei weiterhin nur `https://paper-api.alpaca.markets` an; ein Test-Adapter leitet die Requests auf `127.0.0.1` um. Die Tests prüfen unter anderem: Kaufsignal, Stop-Loss, Gewinnmitnahme, Verkaufssignal, max. 3 Positionen, 5-%-Cap, Cash-Grenze ohne Hebel, Pause nach 2 Verlusten inkl. Ablauf, offene Orders, abgelehnte Orders, fehlende/falsche Secrets, Papierendpunkt-Sperre, den Backtest und den Taktgeber (Viertelstunden-Takt, Wiederholversuche, Übergabe). `python test_bot.py` startet alle Testmodule (`test_bot.py`, `test_units.py`, `test_ticker.py`); `python test_units.py` bzw. `python test_ticker.py` starten nur die jeweiligen Unit-Tests.
 
 ## Backtest
 
@@ -133,8 +140,8 @@ python bot.py
 
 ## Grenzen und Hinweise
 
-- **Zeitplan:** GitHub Actions führt geplante Workflows auf öffentlichen Repositories kostenlos aus, kann sie bei hoher Last aber um einige Minuten verzögern. Der kürzeste sinnvolle Takt ist 15 Minuten; der Bot ist darauf ausgelegt.
-- **60-Tage-Regel:** GitHub deaktiviert geplante Workflows automatisch, wenn 60 Tage lang keine Aktivität im Repository war. Ein manueller Lauf oder ein Commit reaktiviert den Zeitplan.
+- **Zeitplan:** GitHub Actions startet geplante Workflows (`schedule`) auf öffentlichen Repositories oft erst Stunden später oder lässt sie aus. Deshalb startet der Taktgeber (`ticker.yml`) den Bot per API jede Viertelstunde. Sein Job wartet zwischen den Starts und belegt dabei dauerhaft einen kostenlosen Runner öffentlicher Repositories; nach 5,5 Stunden übergibt er an einen neuen Lauf. Ganz ohne Verzögerung geht es nicht: API-Aufruf und Runner-Start brauchen meist 10 bis 60 Sekunden.
+- **60-Tage-Regel:** GitHub deaktiviert den eigenen Zeitplan, wenn 60 Tage lang keine Aktivität im Repository war. Der Taktgeber ist nicht betroffen, weil er sich per `workflow_dispatch` selbst weiterstartet. Ein manueller Lauf oder ein Commit reaktiviert den Notreserve-Zeitplan.
 - **Mindestordersumme:** Alpaca verlangt für USD-Kryptopaare mindestens 10 $ Ordervolumen. Bei 5 % pro Position werden Käufe erst ab etwa 200 $ Kontostand möglich.
 - **Krypto-Orders:** Der Bot nutzt ausschließlich `market`-Orders mit `time_in_force=gtc` und `qty` (max. 9 Nachkommastellen). Krypto-Bracket-Orders werden von Alpaca nicht unterstützt; deshalb überwacht der Bot Stop-Loss und Gewinnmitnahme selbst bei jedem Lauf.
 - **Kein Short, kein Hebel:** Es wird nur gekauft, was mit dem verfügbaren Cash bezahlt werden kann. Verkauft wird nur, was als Position vorhanden ist.
